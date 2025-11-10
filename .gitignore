@@ -1,0 +1,12 @@
+*.env
+.env
+
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+
+/data
+*.log
+
+AGENTS.md
+PROJECT.md

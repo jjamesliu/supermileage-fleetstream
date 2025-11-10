@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FleetStream Telemetry Event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "vehicle_id",
+    "run_id",
+    "sequence_number",
+    "event_time",
+    "source",
+    "speed_mps",
+    "acceleration_mps2",
+    "motor_rpm",
+    "voltage_v",
+    "current_a",
+    "power_w",
+    "motor_temp_c",
+    "distance_m"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Canonical event schema version."
+    },
+    "event_id": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "Deterministic SHA-256 identity derived from vehicle_id, run_id, and sequence_number."
+    },
+    "vehicle_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable identifier for the vehicle or configured synthetic vehicle."
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable identifier for one test, replay, simulation, or synthetic run."
+    },
+    "sequence_number": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Zero-based or source-defined nonnegative event sequence within the run; convention must be consistent per producer."
+    },
+    "event_time": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$",
+      "description": "Event occurrence time in UTC ISO 8601/RFC 3339 form, ending in Z."
+    },
+    "source": {
+      "type": "string",
+      "enum": [
+        "synthetic",
+        "tamu_recorded",
+        "ucla_simulated",
+        "ucla_recorded"
+      ],
+      "description": "Provenance class for this event."
+    },
+    "speed_mps": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Longitudinal speed in metres per second."
+    },
+    "acceleration_mps2": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Longitudinal acceleration in metres per second squared."
+    },
+    "motor_rpm": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Motor rotational speed in revolutions per minute."
+    },
+    "voltage_v": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Voltage at the configured electrical measurement point, in volts."
+    },
+    "current_a": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Current at the configured electrical measurement point, in amperes."
+    },
+    "power_w": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Electrical power at the same configured point, in watts."
+    },
+    "motor_temp_c": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Motor temperature in degrees Celsius."
+    },
+    "distance_m": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "Cumulative distance within this run, in metres."
+    }
+  }
+}

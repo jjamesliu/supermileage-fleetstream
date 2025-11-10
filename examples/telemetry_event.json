@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "event_id": "sha256:8fd38be3e649af11574840f33395dfbe7b93cb7e8dc389c81f38fb11c2c8b6ae",
+  "vehicle_id": "fleetstream-sim-vehicle-001",
+  "run_id": "synthetic-demo-20261210-001",
+  "sequence_number": 0,
+  "event_time": "2026-12-10T20:00:00Z",
+  "source": "synthetic",
+  "speed_mps": 12.5,
+  "acceleration_mps2": 0.3,
+  "motor_rpm": 262.0,
+  "voltage_v": 48.0,
+  "current_a": 8.25,
+  "power_w": 396.0,
+  "motor_temp_c": null,
+  "distance_m": 125.0
+}
