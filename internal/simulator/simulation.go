@@ -1,6 +1,7 @@
 package simulator
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -44,6 +45,16 @@ func DefaultRunConfig() RunConfig {
 // the initial sample. Event timestamps derive only from StartTime and integer
 // physics ticks.
 func Run(cfg RunConfig, emit func(telemetry.TelemetryEvent) error) error {
+	return RunContext(context.Background(), cfg, emit)
+}
+
+// RunContext is Run with cooperative cancellation checked before every
+// physics tick. An arbitrary emit callback that blocks indefinitely cannot
+// be interrupted unless that callback supports cancellation itself.
+func RunContext(ctx context.Context, cfg RunConfig, emit func(telemetry.TelemetryEvent) error) error {
+	if ctx == nil {
+		return errors.New("simulation context must not be nil")
+	}
 	if emit == nil {
 		return errors.New("event callback must not be nil")
 	}
@@ -57,6 +68,11 @@ func Run(cfg RunConfig, emit func(telemetry.TelemetryEvent) error) error {
 	var sequenceNumber uint64
 
 	for tick := int64(0); tick < physicsTicks; tick++ {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
 		control, err := cfg.Controller.Control(cfg.Vehicle, state)
 		if err != nil {
 			return fmt.Errorf("calculate control at physics tick %d: %w", tick, err)
