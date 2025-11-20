@@ -9,9 +9,11 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"fleetstream/internal/publisher"
 	"fleetstream/internal/simulator"
 	"fleetstream/internal/telemetry"
 )
@@ -46,6 +48,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	physicsInterval := flags.Duration("physics-interval", defaults.RunConfig.PhysicsInterval, "physics integration interval (for example 100ms)")
 	telemetryInterval := flags.Duration("telemetry-interval", defaults.RunConfig.TelemetryInterval, "telemetry sampling interval (for example 1s)")
 	channelCapacity := flags.Int("channel-capacity", defaults.ChannelCapacity, "bounded shared telemetry channel capacity")
+	outputMode := flags.String("output", "jsonl", "output mode: jsonl or kafka")
+	kafkaBrokers := flags.String("kafka-brokers", "localhost:9092", "comma-separated Kafka bootstrap brokers")
+	kafkaTopic := flags.String("kafka-topic", "fleetstream.telemetry.raw", "Kafka telemetry topic")
+	kafkaDeliveryTimeout := flags.Duration("kafka-delivery-timeout", 30*time.Second, "maximum time to deliver one Kafka record")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -74,8 +80,33 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	config.RunConfig.PhysicsInterval = *physicsInterval
 	config.RunConfig.TelemetryInterval = *telemetryInterval
 
-	encoder := json.NewEncoder(stdout)
-	return simulator.RunFleet(ctx, config, func(event telemetry.TelemetryEvent) error {
-		return encoder.Encode(event)
-	})
+	switch *outputMode {
+	case "jsonl":
+		encoder := json.NewEncoder(stdout)
+		return simulator.RunFleet(ctx, config, func(event telemetry.TelemetryEvent) error {
+			return encoder.Encode(event)
+		})
+	case "kafka":
+		kafkaPublisher, err := publisher.NewKafkaPublisher(publisher.KafkaConfig{
+			BootstrapBrokers: strings.Split(*kafkaBrokers, ","),
+			Topic:            *kafkaTopic,
+			DeliveryTimeout:  *kafkaDeliveryTimeout,
+		})
+		if err != nil {
+			return err
+		}
+		defer kafkaPublisher.Close()
+
+		readyCtx, cancel := context.WithTimeout(ctx, *kafkaDeliveryTimeout)
+		defer cancel()
+		if err := kafkaPublisher.CheckReady(readyCtx); err != nil {
+			return err
+		}
+		fmt.Fprintf(stderr, "publishing fleet telemetry to Kafka topic %q\n", *kafkaTopic)
+		return simulator.RunFleet(ctx, config, func(event telemetry.TelemetryEvent) error {
+			return kafkaPublisher.Publish(ctx, event)
+		})
+	default:
+		return fmt.Errorf("invalid -output %q: expected jsonl or kafka", *outputMode)
+	}
 }

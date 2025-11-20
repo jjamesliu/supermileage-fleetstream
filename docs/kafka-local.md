@@ -89,6 +89,54 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
 
 The console tools are included in the official Kafka image. Use `docker compose exec -T` when piping input or output so Compose does not allocate a TTY.
 
+## Go fleet publisher
+
+The simulator uses one franz-go client (`github.com/twmb/franz-go` v1.22.4) per process. The existing `RunFleet` API already delivers events serially to one callback; Kafka mode uses that callback to call `ProduceSync` for each event. It therefore waits for each broker acknowledgment before the callback accepts the next event. Vehicle simulations remain concurrent and the fleet's bounded event channel continues to provide backpressure.
+
+Kafka records use `vehicle_id` as the key, which keeps a vehicle's records on one partition for a stable partition count. The record value is the complete canonical JSON event. Its Kafka record timestamp is the producer's publication time; the synthetic `event_time` remains unchanged in the JSON value.
+
+```sh
+go run ./cmd/simulator -output kafka
+```
+
+Useful Kafka flags are:
+
+```text
+-output jsonl|kafka                 (default: jsonl)
+-kafka-brokers localhost:9092       (comma-separated bootstrap addresses)
+-kafka-topic fleetstream.telemetry.raw
+-kafka-delivery-timeout 30s
+```
+
+The producer enforces a minimum one-second delivery timeout because franz-go validates Kafka record delivery timeouts at that lower bound.
+
+For example, send a small fleet to Kafka:
+
+```sh
+go run ./cmd/simulator \
+  -output kafka \
+  -vehicles 10 \
+  -vehicle-prefix dev-car \
+  -run-id local-kafka-check-001 \
+  -duration 60s \
+  -telemetry-interval 1s
+```
+
+The CLI checks broker connectivity with a deadline before starting simulations. Publishing errors flow through the existing fleet callback, cancel remaining producers, and return a nonzero process status. SIGINT and SIGTERM cancel the run; each publish also has the configured delivery timeout. `Close` is deferred so the shared client is closed on normal completion, error, or interruption. The callback is synchronous, so a slow broker applies backpressure to all vehicle producers.
+
+Inspect a run with the Kafka console consumer (use your run ID to distinguish records):
+
+```sh
+docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 \
+  --topic fleetstream.telemetry.raw \
+  --from-beginning \
+  --property print.key=true \
+  --property key.separator='\t'
+```
+
+This is an acknowledged synchronous baseline, not end-to-end exactly-once delivery. franz-go's producer idempotency handles protocol-level retries within the producer session. It does not deduplicate independently replayed logical events, and it does not guarantee recovery of events after a producer process crash. A broker acknowledgment means the configured in-sync replicas acknowledged the write; this local single-broker configuration has only one replica and no broker-level fault tolerance.
+
 ## Separate smoke-test topic
 
 Use a separate topic for manual smoke testing so test records do not pollute canonical telemetry:
