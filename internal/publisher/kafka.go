@@ -32,7 +32,7 @@ type KafkaPublisher struct {
 	client  *kgo.Client
 	topic   string
 	timeout time.Duration
-	
+
 	mu     sync.RWMutex
 	closed bool
 }
@@ -41,6 +41,14 @@ type KafkaPublisher struct {
 // client. franz-go enables idempotent writes by default; requiring all ISR
 // acknowledgments is also required for that producer mode.
 func NewKafkaPublisher(cfg KafkaConfig) (*KafkaPublisher, error) {
+	client, err := newKafkaClient(cfg, maxBufferedRecords, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &KafkaPublisher{client: client, topic: cfg.Topic, timeout: cfg.DeliveryTimeout}, nil
+}
+
+func validateKafkaConfig(cfg KafkaConfig) ([]string, error) {
 	if len(cfg.BootstrapBrokers) == 0 {
 		return nil, errors.New("at least one Kafka bootstrap broker is required")
 	}
@@ -66,18 +74,33 @@ func NewKafkaPublisher(cfg KafkaConfig) (*KafkaPublisher, error) {
 	if cfg.DeliveryTimeout < time.Second {
 		return nil, errors.New("Kafka delivery timeout must be at least one second")
 	}
+	return brokers, nil
+}
 
-	client, err := kgo.NewClient(
+func newKafkaClient(cfg KafkaConfig, bufferedRecords int, linger time.Duration) (*kgo.Client, error) {
+	brokers, err := validateKafkaConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if bufferedRecords <= 0 {
+		return nil, errors.New("Kafka maximum buffered records must be positive")
+	}
+	if linger < 0 {
+		return nil, errors.New("Kafka producer linger must not be negative")
+	}
+	opts := []kgo.Opt{
 		kgo.SeedBrokers(brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)),
-		kgo.MaxBufferedRecords(maxBufferedRecords),
+		kgo.MaxBufferedRecords(bufferedRecords),
 		kgo.RecordDeliveryTimeout(cfg.DeliveryTimeout),
-	)
+		kgo.ProducerLinger(linger),
+	}
+	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka producer: %w", err)
 	}
-	return &KafkaPublisher{client: client, topic: cfg.Topic, timeout: cfg.DeliveryTimeout}, nil
+	return client, nil
 }
 
 // CheckReady verifies that a broker can be reached before fleet generation
