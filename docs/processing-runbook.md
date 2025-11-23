@@ -1,6 +1,6 @@
 # FleetStream Spark Kafka Smoke Test
 
-This is a host-run PySpark Structured Streaming check. It reads Kafka's binary key and value, casts them to strings, keeps the source metadata, and prints a small number of unmodified payloads to Spark's console sink. It does not parse or validate telemetry JSON.
+These host-run PySpark Structured Streaming applications consume Kafka locally. `kafka_smoke_test.py` displays raw payloads and Kafka metadata; `telemetry_stream.py` deserializes and classifies canonical events; `telemetry_dedup.py` filters invalid rows and performs stateful event-time deduplication.
 
 ## Runtime and compatibility
 
@@ -8,7 +8,7 @@ This is a host-run PySpark Structured Streaming check. It reads Kafka's binary k
 - Spark's Scala binary version: **2.13**.
 - Kafka connector: `org.apache.spark:spark-sql-kafka-0-10_2.13:4.3.0`, loaded through Spark's `spark.jars.packages` setting.
 - Python: use **3.12** (Spark 4.3 supports Python 3.11+).
-- Java: use **17 or 21**. Spark 4.3's supported Java versions are 17, 21, and 25. The inspected development machine has Java 22, which is outside that supported set; set `JAVA_HOME` to a JDK 17 or 21 before running.
+- Java: use **17 or 21**. Spark 4.3's supported Java versions are 17, 21, and 25. Verify `java -version` reports a supported version before running.
 
 Spark 4.3 is compiled for Scala 2.13, and its Kafka integration guide specifies the matching `_2.13` artifact at the same Spark version. See the [Spark 4.3 overview](https://spark.apache.org/docs/4.3.0/) and [Kafka integration guide](https://spark.apache.org/docs/4.3.0/streaming/structured-streaming-kafka-integration.html).
 
@@ -18,20 +18,22 @@ From the repository root, select installed Python 3.12 and a JDK 17 or 21. On ma
 
 ```bash
 brew install python@3.12 openjdk@21
-export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+export JAVA_HOME="/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
 export PATH="$JAVA_HOME/bin:$PATH"
 java -version
 python3.12 --version
 
 python3.12 -m venv processing/.venv
 source processing/.venv/bin/activate
+export PYSPARK_PYTHON="$VIRTUAL_ENV/bin/python"
+export PYSPARK_DRIVER_PYTHON="$VIRTUAL_ENV/bin/python"
 python -m pip install --upgrade pip
 python -m pip install -r processing/requirements.txt
 ```
 
 PySpark and the Kafka connector JAR are pinned to Spark 4.3.0. The connector is resolved from Maven Central when the app starts, so first startup requires network access. `requirements.txt` pins PySpark; its package metadata selects its compatible Py4J dependency.
 
-Run the fast unit tests without needing Java or PySpark installed:
+Run the unit and local Spark DataFrame tests from the repository root with the environment activated and Java selected:
 
 ```bash
 python -m unittest discover -s processing/tests -v
@@ -112,6 +114,363 @@ python processing/kafka_smoke_test.py \
 
 The query should terminate with a summary similar to `Spark input summary: batches=1 total_input_records=600` (batch count can vary). Spark offset progress accounting deduplicates callback notifications by batch ID and waits for the query termination listener event before reporting. That terminal event also acts as a drain barrier for progress callbacks delivered asynchronously.
 
+## Telemetry deserialization and validation
+
+### Modules and field mapping
+
+- `processing/telemetry_schema.py` loads required fields, version, source enum, and string patterns from `schemas/telemetry_v1.schema.json`, and defines the explicit Spark `StructType`.
+- `processing/telemetry_validation.py` uses Spark SQL `try_parse_json`, `json_object_keys`, `schema_of_variant`, `try_variant_get`, and `from_json` to classify each input row. It has no Python UDFs.
+- `processing/telemetry_stream.py` reads Kafka, runs one classified streaming query, emits batch/execution summaries, and prints a bounded sample of invalid rows.
+
+The event fields are flattened into their canonical names. `event_time` is Spark `TimestampType` interpreted in UTC; measurements are nullable `DoubleType`; identifiers/source are strings; and `schema_version` is `IntegerType`. Go uses `uint64` for `sequence_number`, while Spark `LongType` is signed. The implementation uses `DecimalType(20,0)`, which can represent the full uint64 range, and rejects values greater than `2^64-1`.
+
+The classified result keeps all typed fields plus `payload`, `vehicle_key`, `topic`, `partition`, `offset`, and `kafka_timestamp`, followed by non-null `is_valid` and `validation_errors`. Explicitly null measurements are accepted. A missing nullable measurement is rejected because every schema field is required. Wrong JSON types are reported before parser coercion and their typed value is set to null; the original value remains in `payload`.
+
+Validation error codes include `invalid_json`, `json_not_object`, `missing_required_field:<field>`, `unexpected_field:<field>`, `invalid_type:<field>`, `unsupported_schema_version`, `invalid_event_id`, `empty_identifier:<field>`, `invalid_event_time`, `unsupported_source`, `negative_sequence_number`, `sequence_number_out_of_range`, `non_finite:<field>`, `unrepresentable_number:<field>`, and `kafka_key_mismatch`. Valid rows have an empty error array. A malformed/non-object payload receives only its JSON-level rejection reason, avoiding secondary field errors.
+
+### Run the validation query
+
+Use a new checkpoint dedicated to this query; it has a unique `telemetry-validation-*` default and does not reuse the smoke-test checkpoint. The diagnostic sample limit is across the whole execution, not per micro-batch.
+
+```bash
+source processing/.venv/bin/activate
+export PYSPARK_PYTHON="$VIRTUAL_ENV/bin/python"
+export PYSPARK_DRIVER_PYTHON="$VIRTUAL_ENV/bin/python"
+python processing/telemetry_stream.py \
+  --bootstrap-servers localhost:9092 \
+  --topic fleetstream.telemetry.raw \
+  --starting-offsets earliest \
+  --max-offsets-per-trigger 15000 \
+  --trigger-mode available-now \
+  --sample-rows 10 \
+  --checkpoint-location "processing/.checkpoints/telemetry-validation-$(date -u +%Y%m%dT%H%M%SZ)"
+```
+
+Each `telemetry_batch` line reports input, valid, invalid, and validation error-category counts. `telemetry_invalid_sample` lines include raw payload, Kafka metadata, and rejection codes. `telemetry_execution` reports deduplicated totals. Error-category totals can exceed invalid records because one record can have several errors. The app checks `input_records == valid_records + invalid_records` and cross-checks classified input against Spark query progress. Successful empty/resumed executions report zero. `foreachBatch` diagnostics are not durable and do not promise exactly-once external effects.
+
+### Isolated integration experiments A, B, and C
+
+These procedures create fresh test topics and new processing checkpoints. They never publish invalid data to `fleetstream.telemetry.raw` and never delete a topic, Kafka volume, or old checkpoint. Start the local broker first as shown above.
+
+For **Experiment A**, create a fresh topic and publish 600 valid records:
+
+```bash
+STAMP="$(date -u +%Y%m%d%H%M%S)-$(uuidgen | tr -d '-')"
+TOPIC_A="fleetstream.validation.a.$STAMP"
+RUN_A="validation-a-$STAMP"
+CHECKPOINT_A="processing/.checkpoints/$RUN_A"
+docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --create \
+  --topic "$TOPIC_A" --partitions 3 --replication-factor 1 \
+  --config min.insync.replicas=1 --config retention.ms=604800000 \
+  --config cleanup.policy=delete
+go run ./cmd/simulator -vehicles 10 -run-id "$RUN_A" -duration 60s \
+  -output kafka -kafka-mode async -kafka-brokers localhost:9092 \
+  -kafka-topic "$TOPIC_A"
+python processing/telemetry_stream.py --topic "$TOPIC_A" \
+  --starting-offsets earliest --trigger-mode available-now \
+  --checkpoint-location "$CHECKPOINT_A"
+```
+
+Expected execution totals: `input_records=600`, `valid_records=600`, `invalid_records=0`.
+
+For **Experiment B**, use another isolated topic, publish 600 valid simulator records, then append 10 invalid records:
+
+```bash
+TOPIC_B="fleetstream.validation.b.$STAMP"
+RUN_B="validation-b-$STAMP"
+CHECKPOINT_B="processing/.checkpoints/$RUN_B"
+docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --create \
+  --topic "$TOPIC_B" --partitions 3 --replication-factor 1 \
+  --config min.insync.replicas=1 --config retention.ms=604800000 \
+  --config cleanup.policy=delete
+go run ./cmd/simulator -vehicles 10 -run-id "$RUN_B" -duration 60s \
+  -output kafka -kafka-mode async -kafka-brokers localhost:9092 \
+  -kafka-topic "$TOPIC_B"
+python3.12 - "$RUN_B" <<'PY' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server localhost:9092 --topic "$TOPIC_B" \
+  --property parse.key=true --property key.separator='|'
+import json
+import sys
+
+run_id = sys.argv[1]
+base = {
+    "schema_version": 1,
+    "event_id": "sha256:" + "0" * 64,
+    "vehicle_id": "validation-invalid-vehicle",
+    "run_id": run_id,
+    "sequence_number": 1000,
+    "event_time": "2026-12-13T12:00:00Z",
+    "source": "synthetic",
+    "speed_mps": 1.0,
+    "acceleration_mps2": 0.0,
+    "motor_rpm": 0.0,
+    "voltage_v": 48.0,
+    "current_a": 0.0,
+    "power_w": 10.0,
+    "motor_temp_c": None,
+    "distance_m": 0.0,
+}
+messages = [
+    ("bad-syntax-1", '{"schema_version":'),
+    ("bad-syntax-2", "not-json"),
+]
+for index in range(2):
+    event = dict(base, vehicle_id=f"missing-{index}", event_id="sha256:" + f"{index + 1:064x}")
+    if index == 0:
+        del event["motor_temp_c"]
+    else:
+        del event["run_id"]
+    messages.append((event["vehicle_id"], json.dumps(event, separators=(",", ":"))))
+for index, bad_value in enumerate(("12.5", True)):
+    event = dict(base, vehicle_id=f"bad-type-{index}", event_id="sha256:" + f"{index + 3:064x}")
+    event["speed_mps"] = bad_value
+    messages.append((event["vehicle_id"], json.dumps(event, separators=(",", ":"))))
+for index, timestamp in enumerate(("2026-02-30T12:00:00Z", "2026-12-13T04:00:00-08:00")):
+    event = dict(base, vehicle_id=f"bad-time-{index}", event_id="sha256:" + f"{index + 5:064x}")
+    event["event_time"] = timestamp
+    messages.append((event["vehicle_id"], json.dumps(event, separators=(",", ":"))))
+event = dict(base, vehicle_id="bad-version", event_id="sha256:" + f"{7:064x}")
+event["schema_version"] = 2
+messages.append((event["vehicle_id"], json.dumps(event, separators=(",", ":"))))
+event = dict(base, vehicle_id="bad-key", event_id="sha256:" + f"{8:064x}")
+messages.append(("wrong-kafka-key", json.dumps(event, separators=(",", ":"))))
+
+for key, value in messages:
+    print(f"{key}|{value}")
+PY
+python processing/telemetry_stream.py --topic "$TOPIC_B" \
+  --starting-offsets earliest --trigger-mode available-now \
+  --checkpoint-location "$CHECKPOINT_B" --sample-rows 10
+```
+
+Expected totals: `input_records=610`, `valid_records=600`, `invalid_records=10`. Review the bounded `telemetry_invalid_sample` diagnostics for original payloads, topic/partition/offset/timestamps, and rejection reasons.
+
+For **Experiment C**, publish nothing and rerun B with its existing checkpoint:
+
+```bash
+python processing/telemetry_stream.py --topic "$TOPIC_B" \
+  --starting-offsets earliest --trigger-mode available-now \
+  --checkpoint-location "$CHECKPOINT_B" --sample-rows 10
+```
+
+Expected totals: `input_records=0`, `valid_records=0`, `invalid_records=0`, with exit status zero. `startingOffsets` only affects a new checkpoint. To replay retained topic data, use a separate checkpoint and `earliest`.
+
+### Validation limitations
+
+- This validates the v1 requirements, top-level additional-properties rule, value types, version, identifiers, event time, source enum, numeric finiteness, and Kafka key. It does not recompute the deterministic SHA-256 identity; it checks the schema's event ID pattern only.
+- Spark `DoubleType` has finite binary floating-point precision. Very large values that cannot be represented as finite doubles are rejected. `TimestampType` stores microsecond precision, so the raw payload remains the provenance-preserving timestamp representation.
+- JSON integer fields expressed as integral `BIGINT`, decimal values with at most 18 fractional digits that are mathematically integral, or exactly representable integral doubles up to `2^53` are accepted. Extremely high-precision decimals and larger doubles are rejected rather than silently rounded. The canonical Go producer emits integer tokens for `schema_version` and `sequence_number`.
+- The diagnostic accumulator retains per-batch IDs for duplicate/retry accounting during a query run. A long-running processing-time query therefore uses memory proportional to its number of micro-batches.
+- This is contract validation, not physical plausibility validation. It adds no vehicle-specific limits and does not deduplicate events or persist invalid records to a quarantine sink.
+
+## Stateful telemetry deduplication
+
+### Operator and metrics
+
+`processing/telemetry_dedup.py` reuses the Kafka metadata projection and canonical validator. It filters invalid rows before calling `withWatermark("event_time", ...)` and `dropDuplicatesWithinWatermark(["event_id"])`. Spark owns the distributed state; there is no Python set or driver-side deduplication. Valid telemetry fields, the raw payload, and Kafka metadata are retained in emitted records.
+
+Run with:
+
+```bash
+python processing/telemetry_dedup.py \
+  --bootstrap-servers localhost:9092 \
+  --topic "$TOPIC" \
+  --starting-offsets earliest \
+  --max-offsets-per-trigger 15000 \
+  --trigger-mode available-now \
+  --processing-interval "2 seconds" \
+  --watermark-delay "2 minutes" \
+  --shuffle-partitions 4 \
+  --sample-rows 10 \
+  --checkpoint-location "processing/.checkpoints/telemetry-dedup-$RUN_ID"
+```
+
+Every `telemetry_dedup_batch` diagnostic joins the `foreachBatch` unique output count to Spark's asynchronous progress event by batch ID. Repeated progress or output callbacks do not add the same batch to execution totals twice. A batch accounting mismatch fails the run. `telemetry_dedup_sample` output is globally bounded by `--sample-rows`. A successful run prints `telemetry_dedup_execution`; an empty resumed run reports zero input and output.
+
+State metrics use Spark 4.3 `StreamingQueryProgress.stateOperators`: `numRowsTotal` is reported as the current row gauge, `memoryUsedBytes` as current state-store memory, and `numRowsUpdated`, `numRowsRemoved`, and `numRowsDroppedByWatermark` as per-trigger counts. The deduplication operator's custom metric `numDroppedDuplicateRows` is the duplicate-suppression count when Spark provides it. Missing metrics are JSON `null`; duplicates are never estimated as input minus output. Execution summaries sum per-trigger counters once per batch but use only the latest available state-size and memory gauges. [Spark's 4.3 deduplication API](https://spark.apache.org/docs/4.3.0/api/python/reference/pyspark.sql/api/pyspark.sql.DataFrame.dropDuplicatesWithinWatermark.html) documents its watermark-scoped guarantee; [Spark's state progress API](https://spark.apache.org/docs/4.3.0/api/scala/org/apache/spark/sql/streaming/StateOperatorProgress.html) lists the state fields.
+
+Watermarks advance from observed event times, not wall-clock time. Spark retains state to honor its documented bound on the time distance between the earliest and latest duplicate event; entries are not promised to expire exactly one watermark delay after arrival. Once state expires, the same ID can be emitted again. Records older than the effective watermark may be dropped, which is distinct from duplicate suppression. A repeated `event_id` with a different payload is silently treated as a duplicate by this operator; the current validator checks the event ID's shape but does not recompute its identity or detect payload conflicts.
+
+Use a fresh checkpoint when changing stateful operator definitions or `--shuffle-partitions`. Never delete or overwrite a checkpoint to make an incompatible query start. Reusing the same checkpoint recovers source offsets and state. The diagnostic `foreachBatch` output is not durable exactly-once storage, and this bounded watermark design does not provide permanent event-ID deduplication or end-to-end exactly-once delivery.
+
+### Stateful Kafka experiments A–E
+
+Run these from the repository root with Kafka available. They use fresh topics and checkpoints. Keep `TOPIC_*` and `RUN_*` variables in the same shell for the experiments that share them. Do not use the primary raw telemetry topic for invalid test records.
+
+Create a helper for isolated topics:
+
+```bash
+STAMP="$(date -u +%Y%m%d%H%M%S)-$(uuidgen | tr -d '-')"
+new_topic() {
+  docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
+    --bootstrap-server localhost:9092 --create \
+    --topic "$1" --partitions 3 --replication-factor 1 \
+    --config min.insync.replicas=1 --config retention.ms=604800000 \
+    --config cleanup.policy=delete
+}
+publish_run() {
+  go run ./cmd/simulator -vehicles 10 -vehicle-prefix car \
+    -run-id "$2" -start-time "$3" -duration 60s -telemetry-interval 1s \
+    -output kafka -kafka-mode async -kafka-brokers localhost:9092 \
+    -kafka-topic "$1"
+}
+run_dedup() {
+  python processing/telemetry_dedup.py --bootstrap-servers localhost:9092 \
+    --topic "$1" --starting-offsets earliest --trigger-mode available-now \
+    --watermark-delay "2 minutes" --sample-rows 0 \
+    --checkpoint-location "$2"
+}
+```
+
+**A — unique workload.**
+
+```bash
+TOPIC_A="fleetstream.dedup.a.$STAMP"
+RUN_A="dedup-a-$STAMP"
+CHECKPOINT_A="processing/.checkpoints/$RUN_A"
+new_topic "$TOPIC_A"
+publish_run "$TOPIC_A" "$RUN_A" "2026-12-14T12:00:00Z"
+run_dedup "$TOPIC_A" "$CHECKPOINT_A"
+```
+
+Expected: 600 source records, 600 unique valid output records, and 0 duplicate rows suppressed (when the Spark metric is available).
+
+**B — same logical publication twice plus ten invalid records.** The fixed run ID, start time, vehicle prefix, and simulator settings make both payload runs repeat their event IDs. Append ten invalid records using the producer below. The diagnostics contain a bounded sample; set `--sample-rows 10` when running if you need to inspect all ten.
+
+```bash
+TOPIC_B="fleetstream.dedup.b.$STAMP"
+RUN_B="dedup-b-$STAMP"
+CHECKPOINT_B="processing/.checkpoints/$RUN_B"
+START_B="2026-12-14T12:00:00Z"
+new_topic "$TOPIC_B"
+publish_run "$TOPIC_B" "$RUN_B" "$START_B"
+publish_run "$TOPIC_B" "$RUN_B" "$START_B"
+python3.12 - "$RUN_B" <<'PY' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server localhost:9092 --topic "$TOPIC_B" \
+  --property parse.key=true --property key.separator='|'
+import hashlib
+import json
+import sys
+
+run_id = sys.argv[1]
+def identity(vehicle_id, run_id, sequence):
+    parts = (vehicle_id, run_id, str(sequence))
+    framed = b"".join(len(p).to_bytes(8, "big") + p for p in
+                      (part.encode("utf-8") for part in parts))
+    return "sha256:" + hashlib.sha256(framed).hexdigest()
+
+base = {
+    "schema_version": 1, "vehicle_id": "bad-test", "run_id": run_id,
+    "sequence_number": 0, "event_time": "2026-12-14T12:00:00Z",
+    "source": "synthetic", "speed_mps": 1.0, "acceleration_mps2": 0.0,
+    "motor_rpm": 0.0, "voltage_v": 48.0, "current_a": 0.0,
+    "power_w": 10.0, "motor_temp_c": None, "distance_m": 0.0,
+}
+records = [("syntax-1", '{"schema_version":'), ("syntax-2", "not-json")]
+cases = []
+for name in ("missing", "wrong-type", "bad-time", "bad-version", "bad-source", "bad-id", "negative-sequence", "wrong-key"):
+    event = dict(base, vehicle_id=name)
+    event["event_id"] = identity(name, run_id, 0)
+    if name == "missing": event.pop("motor_temp_c")
+    if name == "wrong-type": event["speed_mps"] = "1.0"
+    if name == "bad-time": event["event_time"] = "not-a-time"
+    if name == "bad-version": event["schema_version"] = 2
+    if name == "bad-source": event["source"] = "unknown"
+    if name == "bad-id": event["event_id"] = "bad-id"
+    if name == "negative-sequence": event["sequence_number"] = -1
+    key = "mismatched-key" if name == "wrong-key" else name
+    cases.append((key, json.dumps(event, separators=(",", ":"))))
+records.extend(cases)
+for key, value in records:
+    print(f"{key}|{value}")
+PY
+python processing/telemetry_stream.py --topic "$TOPIC_B" --starting-offsets earliest \
+  --trigger-mode available-now --sample-rows 10 \
+  --checkpoint-location "processing/.checkpoints/$RUN_B-validation"
+run_dedup "$TOPIC_B" "$CHECKPOINT_B"
+```
+
+The independent validator should report 1,210 input, 1,200 valid, and 10 invalid. Deduplication should report 1,210 source input and 600 unique output; Spark's direct duplicate metric should report 600 if available.
+
+**C — duplicates across micro-batches.** Publish the same run twice as in B to a fresh topic, but use a small offset cap so the two publications span multiple triggers:
+
+```bash
+TOPIC_C="fleetstream.dedup.c.$STAMP"
+RUN_C="dedup-c-$STAMP"
+new_topic "$TOPIC_C"
+publish_run "$TOPIC_C" "$RUN_C" "2026-12-14T12:00:00Z"
+publish_run "$TOPIC_C" "$RUN_C" "2026-12-14T12:00:00Z"
+python processing/telemetry_dedup.py --topic "$TOPIC_C" \
+  --starting-offsets earliest --max-offsets-per-trigger 200 \
+  --trigger-mode available-now --watermark-delay "2 minutes" --sample-rows 0 \
+  --checkpoint-location "processing/.checkpoints/$RUN_C"
+```
+
+Expected: 1,200 source rows across multiple batches and 600 unique output rows. Confirm batch IDs span more than one `telemetry_dedup_batch` line and the direct duplicate metric totals 600 when available.
+
+**D — checkpoint state recovery.** The event times in this 60-second run remain within the two-minute watermark threshold during the immediate replay.
+
+```bash
+TOPIC_D="fleetstream.dedup.d.$STAMP"
+RUN_D="dedup-d-$STAMP"
+CHECKPOINT_D="processing/.checkpoints/$RUN_D"
+new_topic "$TOPIC_D"
+publish_run "$TOPIC_D" "$RUN_D" "2026-12-14T12:00:00Z"
+run_dedup "$TOPIC_D" "$CHECKPOINT_D"   # 600 input, 600 unique
+publish_run "$TOPIC_D" "$RUN_D" "2026-12-14T12:00:00Z"
+run_dedup "$TOPIC_D" "$CHECKPOINT_D"   # 600 new input, 0 unique
+run_dedup "$TOPIC_D" "$CHECKPOINT_D"   # 0 input, 0 unique
+```
+
+The second query recovers state and offsets from the same checkpoint. Do not change the state partition count or operator definition between these runs.
+
+**E — watermark advancement, eviction, and late data.** This sends six controlled records for one Kafka key in order. IDs use the documented deterministic framed SHA-256 algorithm. A small offset cap gives Spark distinct triggers; the old timestamp is then beyond the observed watermark. The test topic and checkpoint are fresh.
+
+```bash
+TOPIC_E="fleetstream.dedup.e.$STAMP"
+RUN_E="dedup-e-$STAMP"
+new_topic "$TOPIC_E"
+python3.12 - "$RUN_E" <<'PY' | docker compose exec -T kafka /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server localhost:9092 --topic "$TOPIC_E" \
+  --property parse.key=true --property key.separator='|'
+import hashlib, json, sys
+run_id = sys.argv[1]
+def eid(seq):
+    parts = ("watermark-car", run_id, str(seq))
+    frame = b"".join(len(p).to_bytes(8, "big") + p for p in
+                     (part.encode("utf-8") for part in parts))
+    return "sha256:" + hashlib.sha256(frame).hexdigest()
+def record(seq, event_time):
+    return {
+        "schema_version": 1, "event_id": eid(seq), "vehicle_id": "watermark-car",
+        "run_id": run_id, "sequence_number": seq, "event_time": event_time,
+        "source": "synthetic", "speed_mps": 1.0, "acceleration_mps2": 0.0,
+        "motor_rpm": 1.0, "voltage_v": 48.0, "current_a": 1.0,
+        "power_w": 48.0, "motor_temp_c": None, "distance_m": float(seq),
+    }
+events = [
+    record(0, "2026-12-14T12:00:00Z"),
+    record(1, "2026-12-14T12:05:00Z"),
+    record(2, "2026-12-14T12:00:00Z"),  # distinct ID, too late after advancement
+    record(3, "2026-12-14T12:10:00Z"),
+    record(0, "2026-12-14T12:00:00Z"),  # replayed ID, now late as well
+    record(4, "2026-12-14T12:10:01Z"),
+]
+for item in events:
+    print("watermark-car|" + json.dumps(item, separators=(",", ":")))
+PY
+python processing/telemetry_dedup.py --topic "$TOPIC_E" \
+  --starting-offsets earliest --max-offsets-per-trigger 1 \
+  --trigger-mode available-now --watermark-delay "10 seconds" --sample-rows 10 \
+  --checkpoint-location "processing/.checkpoints/$RUN_E"
+```
+
+Inspect each batch's watermark, `state_rows_removed`, `rows_dropped_by_watermark`, and the direct duplicate metric. The distinct late ID should be counted as a watermark drop, while a duplicate can be counted as suppressed only if it reaches the duplicate check before being classified late. Do not expect state eviction at an exact two-minute wall-clock age: watermark movement is driven by observed event times and Spark's operator retention conditions.
+
+These diagnostics demonstrate state behavior, not durable delivery. A repeated ID with changed payload remains an undetected conflict, and state expiration makes deduplication finite rather than permanent.
+
 ### Verify checkpoint resume and independent replay
 
 With a topic that already contains the 600 test records, use these three runs to check resume behavior. Reusing a checkpoint resumes from its committed offsets; a separate checkpoint starts a new read at `earliest`.
@@ -142,7 +501,7 @@ python processing/kafka_smoke_test.py \
 # Expected: total_input_records=600
 ```
 
-Run `python -m unittest discover -s processing/tests -v` to exercise the no-progress, delayed-listener, batch-counting, and failure-propagation regression cases.
+Run `python -m unittest discover -s processing/tests -v` with the venv and supported Java active. This runs the smoke/checkpoint accounting tests, telemetry schema tests, metrics tests, and local Spark DataFrame validation tests. Without a working local JVM, only the non-Spark test modules can run; the validation suite requires Spark to create local DataFrames.
 
 ## Troubleshooting
 

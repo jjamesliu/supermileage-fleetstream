@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 SPARK_VERSION = "4.3.0"
@@ -23,10 +23,10 @@ DEFAULT_TOPIC = "fleetstream.telemetry.raw"
 LISTENER_TERMINATION_TIMEOUT_SECONDS = 10.0
 
 
-def default_checkpoint_location() -> str:
+def default_checkpoint_location(prefix: str = "kafka-smoke") -> str:
     """Return a new checkpoint path so a default run starts from its chosen offsets."""
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + f"-{time.time_ns()}"
-    return str(Path(__file__).resolve().parent / ".checkpoints" / f"kafka-smoke-{stamp}")
+    return str(Path(__file__).resolve().parent / ".checkpoints" / f"{prefix}-{stamp}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -162,6 +162,41 @@ def _progress_value(progress: Any, name: str) -> int:
     return int(getattr(progress, name))
 
 
+def make_progress_listener(
+    accumulator: ProgressAccumulator,
+    progress_callback: Callable[[Any], None] | None = None,
+) -> Any:
+    """Create the Spark listener shared by the smoke and validation applications."""
+    from pyspark.sql.streaming import StreamingQueryListener
+
+    class Listener(StreamingQueryListener):
+        def onQueryStarted(self, event: Any) -> None:
+            pass
+
+        def onQueryProgress(self, event: Any) -> None:
+            try:
+                progress = event.progress
+                accumulator.record(
+                    _progress_value(progress, "batchId"),
+                    _progress_value(progress, "numInputRows"),
+                )
+                if progress_callback is not None:
+                    progress_callback(progress)
+            except Exception as exc:
+                accumulator.mark_accounting_error(exc)
+
+        def onQueryIdle(self, event: Any) -> None:
+            pass
+
+        def onQueryTerminated(self, event: Any) -> None:
+            try:
+                accumulator.mark_terminated(str(event.runId), event.exception)
+            except Exception as exc:
+                accumulator.mark_accounting_error(exc)
+
+    return Listener()
+
+
 def await_successful_query(query: Any, progress: ProgressAccumulator) -> tuple[int, int]:
     """Propagate query errors, then drain listener notifications before summarizing."""
     # Spark's lastProgress can refer to progress recovered from an existing checkpoint.
@@ -182,7 +217,6 @@ def run(args: argparse.Namespace) -> int:
     """Start Spark, consume Kafka, show records, and report counted input rows."""
     try:
         from pyspark.sql import SparkSession
-        from pyspark.sql.streaming import StreamingQueryListener
     except ImportError as exc:
         raise RuntimeError(
             "PySpark is missing. Activate processing/.venv and install "
@@ -198,31 +232,7 @@ def run(args: argparse.Namespace) -> int:
     )
     query = None
     accumulator = ProgressAccumulator()
-
-    class Listener(StreamingQueryListener):
-        def onQueryStarted(self, event: Any) -> None:
-            pass
-
-        def onQueryProgress(self, event: Any) -> None:
-            try:
-                progress = event.progress
-                accumulator.record(
-                    _progress_value(progress, "batchId"),
-                    _progress_value(progress, "numInputRows"),
-                )
-            except Exception as exc:
-                accumulator.mark_accounting_error(exc)
-
-        def onQueryIdle(self, event: Any) -> None:
-            pass
-
-        def onQueryTerminated(self, event: Any) -> None:
-            try:
-                accumulator.mark_terminated(str(event.runId), event.exception)
-            except Exception as exc:
-                accumulator.mark_accounting_error(exc)
-
-    listener = Listener()
+    listener = make_progress_listener(accumulator)
     spark.streams.addListener(listener)
     try:
         source = (
