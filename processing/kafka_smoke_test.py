@@ -20,6 +20,7 @@ KAFKA_CONNECTOR = (
     f"{SPARK_VERSION}"
 )
 DEFAULT_TOPIC = "fleetstream.telemetry.raw"
+LISTENER_TERMINATION_TIMEOUT_SECONDS = 10.0
 
 
 def default_checkpoint_location() -> str:
@@ -93,29 +94,65 @@ def project_kafka_metadata(frame: Any) -> Any:
 
 
 class ProgressAccumulator:
-    """Accumulate input rows once per micro-batch, tolerating duplicate callbacks."""
+    """Accumulate per-batch input and wait for the query listener's terminal event."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
         self._batch_rows: dict[int, int] = {}
+        self._termination_errors: dict[str, str | None] = {}
+        self._accounting_error: str | None = None
 
     def record(self, batch_id: int, input_rows: int) -> None:
-        with self._lock:
-            self._batch_rows.setdefault(batch_id, input_rows)
+        with self._condition:
+            if batch_id < 0 or input_rows < 0:
+                self._accounting_error = (
+                    f"invalid Spark progress values: batch_id={batch_id}, "
+                    f"input_rows={input_rows}"
+                )
+            elif batch_id in self._batch_rows and self._batch_rows[batch_id] != input_rows:
+                self._accounting_error = (
+                    f"conflicting progress values for Spark batch {batch_id}: "
+                    f"{self._batch_rows[batch_id]} and {input_rows} input rows"
+                )
+            else:
+                # Spark may deliver the same progress notification more than once.
+                self._batch_rows.setdefault(batch_id, input_rows)
+            self._condition.notify_all()
+
+    def mark_terminated(self, run_id: str, exception: str | None) -> None:
+        """Record this query run's terminal event, including a reported failure."""
+        with self._condition:
+            self._termination_errors[run_id] = exception
+            self._condition.notify_all()
+
+    def mark_accounting_error(self, error: Exception) -> None:
+        """Preserve callback parsing/recording failures for the main query thread."""
+        with self._condition:
+            self._accounting_error = str(error)
+            self._condition.notify_all()
+
+    def wait_for_termination(
+        self,
+        run_id: str,
+        timeout: float = LISTENER_TERMINATION_TIMEOUT_SECONDS,
+    ) -> tuple[bool, str | None]:
+        """Wait for the terminal event, which follows this run's progress callbacks."""
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            while run_id not in self._termination_errors and self._accounting_error is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False, None
+                self._condition.wait(remaining)
+            if self._accounting_error is not None:
+                raise RuntimeError(f"Spark progress accounting failed: {self._accounting_error}")
+            return True, self._termination_errors[run_id]
 
     def snapshot(self) -> tuple[int, int]:
-        with self._lock:
+        with self._condition:
+            if self._accounting_error is not None:
+                raise RuntimeError(f"Spark progress accounting failed: {self._accounting_error}")
             return len(self._batch_rows), sum(self._batch_rows.values())
-
-    def wait_for(self, batch_id: int, timeout: float = 10.0) -> bool:
-        """Wait for the listener to report a known final batch after query completion."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            with self._lock:
-                if batch_id in self._batch_rows:
-                    return True
-            time.sleep(0.01)
-        return False
 
 
 def _progress_value(progress: Any, name: str) -> int:
@@ -123,6 +160,22 @@ def _progress_value(progress: Any, name: str) -> int:
     if isinstance(progress, dict):
         return int(progress[name])
     return int(getattr(progress, name))
+
+
+def await_successful_query(query: Any, progress: ProgressAccumulator) -> tuple[int, int]:
+    """Propagate query errors, then drain listener notifications before summarizing."""
+    # Spark's lastProgress can refer to progress recovered from an existing checkpoint.
+    # A successful no-input run need not publish a new progress callback at all.
+    query.awaitTermination()
+    terminated, exception = progress.wait_for_termination(str(query.runId))
+    if not terminated:
+        raise RuntimeError(
+            "Spark query terminated, but its progress listener did not deliver the "
+            f"termination event for run {query.runId}"
+        )
+    if exception:
+        raise RuntimeError(f"Spark query terminated with an error: {exception}")
+    return progress.snapshot()
 
 
 def run(args: argparse.Namespace) -> int:
@@ -151,17 +204,23 @@ def run(args: argparse.Namespace) -> int:
             pass
 
         def onQueryProgress(self, event: Any) -> None:
-            progress = event.progress
-            accumulator.record(
-                _progress_value(progress, "batchId"),
-                _progress_value(progress, "numInputRows"),
-            )
+            try:
+                progress = event.progress
+                accumulator.record(
+                    _progress_value(progress, "batchId"),
+                    _progress_value(progress, "numInputRows"),
+                )
+            except Exception as exc:
+                accumulator.mark_accounting_error(exc)
 
         def onQueryIdle(self, event: Any) -> None:
             pass
 
         def onQueryTerminated(self, event: Any) -> None:
-            pass
+            try:
+                accumulator.mark_terminated(str(event.runId), event.exception)
+            except Exception as exc:
+                accumulator.mark_accounting_error(exc)
 
     listener = Listener()
     spark.streams.addListener(listener)
@@ -189,16 +248,7 @@ def run(args: argparse.Namespace) -> int:
             else writer.trigger(processingTime=args.processing_interval)
         )
         query = trigger.start()
-        query.awaitTermination()
-
-        last_progress = query.lastProgress
-        if last_progress is not None:
-            last_batch_id = _progress_value(last_progress, "batchId")
-            if not accumulator.wait_for(last_batch_id):
-                raise RuntimeError(
-                    f"Timed out waiting for Spark progress callback for batch {last_batch_id}"
-                )
-        batches, rows = accumulator.snapshot()
+        batches, rows = await_successful_query(query, accumulator)
         print(
             f"Spark input summary: batches={batches} total_input_records={rows}",
             file=sys.stderr,

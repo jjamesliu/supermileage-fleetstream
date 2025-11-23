@@ -110,7 +110,39 @@ python processing/kafka_smoke_test.py \
   --checkpoint-location "$CHECKPOINT"
 ```
 
-The query should terminate with a summary similar to `Spark input summary: batches=1 total_input_records=600` (batch count can vary). Spark offset progress accounting deduplicates callback notifications by batch ID and waits for the terminal batch progress event before reporting.
+The query should terminate with a summary similar to `Spark input summary: batches=1 total_input_records=600` (batch count can vary). Spark offset progress accounting deduplicates callback notifications by batch ID and waits for the query termination listener event before reporting. That terminal event also acts as a drain barrier for progress callbacks delivered asynchronously.
+
+### Verify checkpoint resume and independent replay
+
+With a topic that already contains the 600 test records, use these three runs to check resume behavior. Reusing a checkpoint resumes from its committed offsets; a separate checkpoint starts a new read at `earliest`.
+
+```bash
+CHECKPOINT="processing/.checkpoints/$RUN_ID"
+REPLAY_CHECKPOINT="processing/.checkpoints/${RUN_ID}-replay"
+
+# New checkpoint: reads all 600 retained records.
+python processing/kafka_smoke_test.py \
+  --bootstrap-servers localhost:9092 --topic "$TOPIC" \
+  --starting-offsets earliest --trigger-mode available-now \
+  --checkpoint-location "$CHECKPOINT"
+# Expected: total_input_records=600
+
+# Same checkpoint, no new Kafka records: succeeds with zero new input.
+python processing/kafka_smoke_test.py \
+  --bootstrap-servers localhost:9092 --topic "$TOPIC" \
+  --starting-offsets earliest --trigger-mode available-now \
+  --checkpoint-location "$CHECKPOINT"
+# Expected: total_input_records=0
+
+# Independent new checkpoint: rereads the retained records.
+python processing/kafka_smoke_test.py \
+  --bootstrap-servers localhost:9092 --topic "$TOPIC" \
+  --starting-offsets earliest --trigger-mode available-now \
+  --checkpoint-location "$REPLAY_CHECKPOINT"
+# Expected: total_input_records=600
+```
+
+Run `python -m unittest discover -s processing/tests -v` to exercise the no-progress, delayed-listener, batch-counting, and failure-propagation regression cases.
 
 ## Troubleshooting
 
