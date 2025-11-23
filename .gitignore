@@ -4,6 +4,14 @@
 .venv/
 __pycache__/
 .ipynb_checkpoints/
+/processing/.venv/
+/processing/.checkpoints/
+/processing/spark-warehouse/
+/processing/metastore_db/
+/processing/derby.log
+/spark-warehouse/
+/metastore_db/
+/derby.log
 
 /data
 /references

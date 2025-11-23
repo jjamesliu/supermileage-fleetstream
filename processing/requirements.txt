@@ -1,0 +1,2 @@
+# PySpark 4.3.0 contains Spark 4.3.0 and resolves the matching Py4J dependency.
+pyspark==4.3.0
