@@ -512,3 +512,109 @@ Run `python -m unittest discover -s processing/tests -v` with the venv and suppo
 - **Checkpoint error:** use a new path for a new query, or retain the original location to resume; do not manually edit checkpoint contents.
 
 Local Spark output and checkpoint artifacts are ignored by Git. The Kafka topic and the simulator's deterministic payloads remain unchanged by this smoke test.
+
+## Persistent Parquet storage (Phase 5.7.6)
+
+`processing/telemetry_storage.py` runs one Structured Streaming query per invocation. Both modes consume Kafka independently and use the existing metadata projection and `classify_telemetry()` implementation. Curated mode additionally calls `build_deduplicated_stream()`; quarantine branches from validated classifications before watermarking. The two jobs have independent offsets/checkpoints and are not transactionally synchronized.
+
+### Datasets
+
+Curated output contains the 15 canonical fields, `vehicle_key`, `topic`, `partition`, `offset`, `kafka_timestamp`, and `event_date`. `event_date` is `to_date(event_time)` in the configured UTC Spark session. The sink partitions by this date. It excludes raw payload and validation-only fields. `sequence_number` remains `DecimalType(20,0)` and nullable measurements remain nullable.
+
+Quarantine output contains decoded `payload`, the five Kafka provenance columns, `validation_errors` (array of strings), and `kafka_date` derived from Kafka's publication timestamp. It keeps every invalid source occurrence and does not deduplicate by event ID. A structurally valid event dropped later as too late by the curated watermark is not a validation failure, so it is not quarantined. Payload/key are Spark's decoded string representations; arbitrary binary Kafka values are not guaranteed to round-trip byte-for-byte. Null payloads and keys are preserved when supplied by Kafka.
+
+### Run a storage query
+
+Run from the repository root with the processing virtual environment, supported Java, and Kafka available. Each mode has a stable default output/checkpoint pair; an existing pair resumes from its checkpoint. Paths supplied relatively are resolved against the current working directory.
+
+```bash
+source processing/.venv/bin/activate
+export PYSPARK_PYTHON="$VIRTUAL_ENV/bin/python"
+export PYSPARK_DRIVER_PYTHON="$VIRTUAL_ENV/bin/python"
+
+# Persist valid, unique events. Curated defaults include a 2-minute watermark.
+python processing/telemetry_storage.py --mode curated \
+  --topic fleetstream.telemetry.raw \
+  --output-path data/curated/telemetry \
+  --checkpoint-location processing/.checkpoints/curated-telemetry \
+  --trigger-mode available-now
+
+# Persist invalid source records independently.
+python processing/telemetry_storage.py --mode quarantine \
+  --topic fleetstream.telemetry.raw \
+  --output-path data/quarantine/telemetry \
+  --checkpoint-location processing/.checkpoints/quarantine-telemetry \
+  --trigger-mode available-now
+```
+
+Shared options include `--bootstrap-servers` (`localhost:9092`), `--topic` (`fleetstream.telemetry.raw`), `--master` (`local[4]`), `--starting-offsets` (`earliest`), `--max-offsets-per-trigger` (`15000`), `--trigger-mode` (`available-now` or `processing-time`), and `--processing-interval` (`2 seconds`). Storage options are required `--mode curated|quarantine`, `--output-path`, `--checkpoint-location`, and `--compression snappy|zstd|gzip|uncompressed` (default `snappy`). Curated-only state settings are `--watermark-delay` (`2 minutes`) and `--shuffle-partitions` (`4`); they do not affect quarantine. `startingOffsets` only applies to a new checkpoint, not resumed progress.
+
+The default directory layout is:
+
+```text
+data/curated/telemetry/event_date=YYYY-MM-DD/...
+data/quarantine/telemetry/kafka_date=YYYY-MM-DD/...
+processing/.checkpoints/{curated-telemetry,quarantine-telemetry}/...
+```
+
+Outputs are append-only native Parquet streaming sinks. Storage diagnostics go to stderr and include unique observed batch IDs, source input count, processing duration where available, latest watermark/state gauges, and available cumulative state metrics. A native file sink may not report a reliable output-row count; it is represented as unavailable. Read the committed dataset to verify output counts. Diagnostic progress is not a substitute for durable data inspection.
+
+### Inspect committed Parquet data
+
+Use the sink root so Spark's file-sink metadata is honored:
+
+```bash
+python - <<'PY'
+from pyspark.sql import SparkSession, functions as F
+spark = (SparkSession.builder.master("local[2]")
+         .config("spark.sql.session.timeZone", "UTC").getOrCreate())
+curated = spark.read.parquet("data/curated/telemetry")
+curated.printSchema()
+curated.select("event_id", "vehicle_id", "event_time", "power_w", "event_date").show(20, False)
+curated.groupBy("vehicle_id").agg(F.avg("power_w").alias("average_power_w")).show()
+print("rows", curated.count(), "distinct event IDs", curated.select("event_id").distinct().count())
+curated.where(F.col("event_date") == "2026-12-13").explain(True)
+quarantine = spark.read.parquet("data/quarantine/telemetry")
+quarantine.select("payload", "topic", "partition", "offset", "validation_errors").show(20, False)
+spark.stop()
+PY
+```
+
+### Pairing, resume, and fresh experiments
+
+The output and checkpoint are a persistent pair. A small sidecar named `.<output-name>.fleetstream-storage.json`, adjacent to the output directory, records the mode, source topic/brokers, resolved paths, partition column, compression, and curated state settings. Reusing the pair with mismatched settings is rejected. If a process stops after the sidecar is atomically created but before Spark starts, retry with the same configuration; the marker is not a transaction log and does not prove that a query ever committed data. If an existing output or checkpoint has no sidecar, the application refuses to guess how they correspond. Inspect them and select a verified pair or new paths. The application never deletes or overwrites output, manifests, or checkpoints.
+
+For a separate replay, choose both a new output path and a new checkpoint path. Never point a fresh checkpoint at an already committed output directory. Output and checkpoint must be distinct and non-overlapping. Changing source identity, output path, partitioning, curated watermark, shuffle/state partition count, or stateful operator may require a new pair. Do not manually edit/delete `_spark_metadata`, checkpoint offsets/commits, or state-store contents.
+
+For safe inspection, list metadata without modifying it:
+
+```bash
+find data/curated/telemetry -maxdepth 2 -type f | sort | head
+find data/curated/telemetry/_spark_metadata -maxdepth 1 -type f | sort | tail
+find processing/.checkpoints/curated-telemetry -maxdepth 2 -type f | sort | head
+```
+
+Spark checkpoints track source progress and state; `_spark_metadata` tracks committed file-sink output. A retry can leave uncommitted physical files, which is why reading through Spark at the sink root matters. Native file-sink behavior depends on intact metadata/checkpoints, recoverable Kafka source records, and filesystem guarantees. Curated and quarantine are independent queries, not an atomic two-sink transaction. Watermark deduplication is bounded rather than permanent. The local Kafka deployment has one broker and no broker-level redundancy. This configuration is not evidence of end-to-end exactly-once delivery or empirically demonstrated crash recovery.
+
+### First live Kafka-to-Parquet experiment
+
+Create a fresh topic, run ID, output paths, and checkpoints. The following example produces 600 events and stores them in curated Parquet:
+
+```bash
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)-$(uuidgen | tr -d '-')"
+TOPIC="fleetstream.storage.$STAMP"
+RUN_ID="storage-$STAMP"
+docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
+  --bootstrap-server localhost:9092 --create --topic "$TOPIC" \
+  --partitions 3 --replication-factor 1 \
+  --config min.insync.replicas=1 --config retention.ms=604800000 \
+  --config cleanup.policy=delete
+go run ./cmd/simulator -vehicles 10 -run-id "$RUN_ID" -duration 60s \
+  -output kafka -kafka-mode async -kafka-brokers localhost:9092 -kafka-topic "$TOPIC"
+python processing/telemetry_storage.py --mode curated --topic "$TOPIC" \
+  --starting-offsets earliest --trigger-mode available-now \
+  --output-path "data/experiments/$STAMP/curated" \
+  --checkpoint-location "processing/.checkpoints/experiments/$STAMP/curated"
+```
+
+Then verify committed rows and distinct event IDs by reading that output root with PySpark. Run quarantine separately with its own output/checkpoint pair if you also want rejected records. Do not reuse the curated pair for the quarantine query.
