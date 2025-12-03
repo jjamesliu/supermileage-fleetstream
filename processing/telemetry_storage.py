@@ -6,8 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import sys
 import threading
+import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +66,7 @@ QUARANTINE_COLUMNS = (
     "payload", *KAFKA_PROVENANCE_FIELDS, "validation_errors", "kafka_date"
 )
 MANIFEST_VERSION = 1
+BENCHMARK_STOP_POLL_SECONDS = 0.2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -77,6 +81,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compression", choices=SUPPORTED_COMPRESSION, default=DEFAULT_COMPRESSION
     )
+    parser.add_argument("--run-id", help="optional benchmark run identifier for structured events")
+    parser.add_argument("--benchmark-events-path", help="append structured query readiness and batch events")
+    parser.add_argument("--benchmark-stop-file", help="stop an instrumented processing-time query when this file appears")
     return parser
 
 
@@ -116,6 +123,8 @@ def validate_storage_args(args: argparse.Namespace) -> None:
     checkpoint = Path(args.checkpoint_location)
     if output == checkpoint or output in checkpoint.parents or checkpoint in output.parents:
         raise ValueError("output and checkpoint directories must be distinct and non-overlapping")
+    if args.benchmark_events_path and (not args.run_id or not args.benchmark_stop_file):
+        raise ValueError("benchmark instrumentation requires --run-id and --benchmark-stop-file")
 
 
 def build_storage_frame(
@@ -251,6 +260,41 @@ class StorageProgress:
             values = [operator[name] for operator in operators]
             return sum(values) if values and all(value is not None for value in values) else None
 
+        batch_metrics = []
+        for batch in batches:
+            state = batch["state_operators"]
+            memory_values = [operator["state_memory_bytes"] for operator in state]
+            row_values = [operator["state_rows_current"] for operator in state]
+            batch_metrics.append({
+                "batch_id": batch["batch_id"],
+                "source_input_records": batch["source_input_records"],
+                "trigger_execution_duration_ms": batch["processing_duration_ms"],
+                "watermark": batch["watermark"],
+                "state_rows_current": (
+                    sum(row_values) if row_values and all(value is not None for value in row_values) else None
+                ),
+                "state_memory_bytes": (
+                    sum(memory_values)
+                    if memory_values and all(value is not None for value in memory_values)
+                    else None
+                ),
+            })
+        known_source_counts = [value for value in source_counts if value is not None]
+        data_batches = (
+            sum(value > 0 for value in source_counts)
+            if source_counts and len(known_source_counts) == len(source_counts)
+            else None
+        )
+        empty_batches = (
+            sum(value == 0 for value in source_counts)
+            if source_counts and len(known_source_counts) == len(source_counts)
+            else None
+        )
+        observed_state_memory = [
+            batch["state_memory_bytes"] for batch in batch_metrics
+            if batch["state_memory_bytes"] is not None
+        ]
+
         latest_operator_batch = next(
             (batch for batch in reversed(batches) if batch["state_operators"]), None
         )
@@ -258,6 +302,9 @@ class StorageProgress:
         return {
             "observed_progress_batches": len(batches),
             "observed_batch_ids": [batch["batch_id"] for batch in batches],
+            "data_containing_batches": data_batches,
+            "empty_or_maintenance_batches": empty_batches,
+            "batch_metrics": batch_metrics,
             "source_input_records": (
                 sum(source_counts)
                 if source_counts and all(value is not None for value in source_counts)
@@ -284,6 +331,7 @@ class StorageProgress:
                 if latest_operators and all(op["state_memory_bytes"] is not None for op in latest_operators)
                 else None
             ),
+            "state_memory_bytes_peak_observed": max(observed_state_memory) if observed_state_memory else None,
             "state_rows_updated": sum_metric("state_rows_updated"),
             "state_rows_removed": sum_metric("state_rows_removed"),
             "rows_dropped_by_watermark": sum_metric("rows_dropped_by_watermark"),
@@ -291,6 +339,148 @@ class StorageProgress:
             # Native file-sink output row counts are not consistently exposed by Spark.
             "sink_output_records": None,
         }
+
+
+class BenchmarkEventWriter:
+    """Append machine-readable readiness and committed-batch events."""
+
+    def __init__(self, path: str | None, run_id: str | None) -> None:
+        self.path = Path(path) if path else None
+        self.run_id = run_id
+        self._lock = threading.Lock()
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(self, event: str, **fields: Any) -> None:
+        if self.path is None:
+            return
+        record = {"event": event, "run_id": self.run_id,
+                  "observed_monotonic_seconds": time.perf_counter(), **fields}
+        line = json.dumps(record, sort_keys=True, allow_nan=False) + "\n"
+        with self._lock, self.path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+
+
+def _kafka_offsets_from_progress(progress: Any) -> dict[int, int]:
+    """Read Kafka next offsets from a completed Spark progress event."""
+    raw = progress.json if hasattr(progress, "json") else progress
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    offsets: dict[int, int] = {}
+    for source in raw.get("sources", []):
+        if "kafka" not in str(source.get("description", "")).lower():
+            continue
+        end_offset = source.get("endOffset")
+        if isinstance(end_offset, str):
+            end_offset = json.loads(end_offset)
+        if not isinstance(end_offset, dict):
+            continue
+        for partition_map in end_offset.values():
+            if isinstance(partition_map, dict):
+                for partition, offset in partition_map.items():
+                    offsets[int(partition)] = int(offset)
+    return offsets
+
+
+def wait_for_benchmark_stop(query: Any, stop_file: Path,
+                            events: BenchmarkEventWriter) -> None:
+    """Poll for the stop marker using PySpark's timeout unit: seconds."""
+    request_logged = False
+    active_trigger_wait_logged = False
+    while query.isActive:
+        if stop_file.exists():
+            if not request_logged:
+                events.write("shutdown_request_received", query_id=str(query.id),
+                             query_run_id=str(query.runId), stop_file=str(stop_file))
+                request_logged = True
+            status = query.status
+            if status.get("isTriggerActive"):
+                if not active_trigger_wait_logged:
+                    events.write("shutdown_waiting_for_active_trigger", query_id=str(query.id),
+                                 query_run_id=str(query.runId), query_status=status)
+                    active_trigger_wait_logged = True
+                # Let the current micro-batch finish before stopping. The
+                # parent process enforces the overall graceful shutdown bound.
+                query.awaitTermination(BENCHMARK_STOP_POLL_SECONDS)
+                continue
+            events.write("streaming_query_stop_initiated", query_id=str(query.id),
+                         query_run_id=str(query.runId))
+            query.stop()
+            events.write("streaming_query_stop_completed", query_id=str(query.id),
+                         query_run_id=str(query.runId), active=query.isActive)
+            return
+        # PySpark awaitTermination(timeout) expects seconds (not milliseconds).
+        query.awaitTermination(BENCHMARK_STOP_POLL_SECONDS)
+    raise RuntimeError("streaming query terminated before receiving the benchmark stop request")
+
+
+def _shutdown_callback_server(gateway: Any, timeout_seconds: float | None = None) -> list[str]:
+    """Close the Python callback listener and wait briefly for its owned threads."""
+    server = getattr(gateway, "_callback_server", None)
+    if server is None:
+        return []
+    if timeout_seconds is None:
+        # Py4J's accept loop waits in select() for accept_timeout seconds. Its
+        # shutdown() joins that thread, so allow that documented interval plus
+        # a small scheduling margin instead of racing the accept-loop timeout.
+        params = getattr(server, "callback_server_parameters", None)
+        accept_timeout = float(getattr(params, "accept_timeout", 5.0) or 0.0)
+        timeout_seconds = max(1.0, accept_timeout + 2.0)
+    accept_thread = getattr(server, "thread", None)
+    connection_threads = list(getattr(server, "connections", ()))
+    connection_workers = [connection for connection in connection_threads
+                          if callable(getattr(connection, "join", None))]
+
+    def stop_callback_connections() -> None:
+        # Py4J's CallbackConnection.close() closes its buffered input stream
+        # before its socket. If its daemon reader is blocked in readline(),
+        # closing that stream can wait forever on the reader's buffer lock.
+        # Shutdown the sockets first so readers wake and release the stream.
+        for connection in connection_threads:
+            callback_socket = getattr(connection, "socket", None)
+            if callback_socket is not None:
+                try:
+                    callback_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    stop_callback_connections()
+    deadline = time.monotonic() + timeout_seconds
+    for connection in connection_workers:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            connection.join(remaining)
+    shutdown_thread = threading.Thread(
+        target=gateway.shutdown_callback_server,
+        name="fleetstream-py4j-callback-shutdown",
+        daemon=True,
+    )
+    shutdown_thread.start()
+    shutdown_thread.join(max(0.0, deadline - time.monotonic()))
+    if shutdown_thread.is_alive():
+        frame = sys._current_frames().get(shutdown_thread.ident)
+        stack = "".join(traceback.format_stack(frame)) if frame is not None else "stack unavailable"
+        return [f"{shutdown_thread.name} blocked in {stack.strip().splitlines()[-1]}"]
+    for thread in ([accept_thread] if accept_thread is not None else []) + connection_workers:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            thread.join(remaining)
+    return [getattr(thread, "name", type(thread).__name__)
+            for thread in connection_workers + ([accept_thread] if accept_thread else [])
+            if thread.is_alive()]
+
+
+def _cleanup_stage(events: BenchmarkEventWriter, name: str, action: Any) -> Exception | None:
+    events.write(f"{name}_initiated")
+    try:
+        action()
+    except Exception as exc:
+        events.write(f"{name}_failed", error_type=type(exc).__name__, error=str(exc))
+        print(f"{name} failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return exc
+    events.write(f"{name}_completed")
+    return None
 
 
 def _start_trigger(writer: Any, args: argparse.Namespace) -> Any:
@@ -330,8 +520,38 @@ def run(args: argparse.Namespace) -> int:
     query = None
     progress = ProgressAccumulator()
     storage_progress = StorageProgress()
-    listener = make_progress_listener(progress, storage_progress.record)
+    benchmark_events = BenchmarkEventWriter(args.benchmark_events_path, args.run_id)
+    instrumentation_state = {"ready": False}
+
+    def record_progress(value: Any) -> None:
+        storage_progress.record(value)
+        offsets = _kafka_offsets_from_progress(value)
+        raw = value.json if hasattr(value, "json") else value
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+        query_id = str(raw.get("id", ""))
+        query_run_id = str(raw.get("runId", ""))
+        batch_id = int(raw.get("batchId", -1))
+        input_rows = int(raw.get("numInputRows", 0))
+        benchmark_events.write(
+            "batch_committed", query_id=query_id, query_run_id=query_run_id,
+            batch_id=batch_id, input_rows=input_rows,
+            source_committed_next_offsets={str(partition): offset
+                                           for partition, offset in offsets.items()},
+            offset_evidence="successful_query_progress_after_batch_completion",
+            spark_progress=raw,
+        )
+        if args.benchmark_events_path and offsets and not instrumentation_state["ready"]:
+            instrumentation_state["ready"] = True
+            benchmark_events.write(
+                "ready", query_id=query_id, query_run_id=query_run_id,
+                source_initialized=True, active_query_progress=True,
+                source_offsets={str(partition): offset for partition, offset in offsets.items()},
+            )
+
+    listener = make_progress_listener(progress, record_progress)
     spark.streams.addListener(listener)
+    gateway = None
     try:
         kafka_rows = (
             spark.readStream.format("kafka")
@@ -344,8 +564,19 @@ def run(args: argparse.Namespace) -> int:
         )
         output = build_storage_stream(kafka_rows, args.mode, args.watermark_delay)
         writer = build_parquet_writer(output, args)
+        query_execution_started = time.perf_counter()
         query = _start_trigger(writer, args).start()
+        if args.benchmark_events_path:
+            benchmark_events.write("query_started", query_id=str(query.id),
+                                   query_run_id=str(query.runId), active=query.isActive)
+            wait_for_benchmark_stop(query, Path(args.benchmark_stop_file), benchmark_events)
+            benchmark_events.write("query_termination_wait_initiated", query_id=str(query.id),
+                                   query_run_id=str(query.runId))
         batches, source_rows = await_successful_query(query, progress)
+        if args.benchmark_events_path:
+            benchmark_events.write("query_termination_wait_completed", query_id=str(query.id),
+                                   query_run_id=str(query.runId))
+        query_execution_elapsed_seconds = time.perf_counter() - query_execution_started
         execution = storage_progress.snapshot()
         if execution["source_input_records"] != source_rows:
             raise RuntimeError(
@@ -360,6 +591,7 @@ def run(args: argparse.Namespace) -> int:
             compression=args.compression,
             trigger_mode=args.trigger_mode,
             progress_batches=batches,
+            query_execution_elapsed_seconds=query_execution_elapsed_seconds,
         )
         print(f"telemetry_storage_execution {json.dumps(execution, sort_keys=True)}", file=sys.stderr)
         return 0
@@ -367,14 +599,45 @@ def run(args: argparse.Namespace) -> int:
         print("Interrupted; stopping telemetry storage query.", file=sys.stderr)
         return 130
     finally:
-        try:
-            if query is not None and query.isActive:
-                query.stop()
-        finally:
-            try:
-                spark.streams.removeListener(listener)
-            finally:
-                spark.stop()
+        active_error = sys.exc_info()[1]
+        cleanup_errors: list[str] = []
+        if args.benchmark_events_path:
+            from pyspark import SparkContext
+            gateway = SparkContext._gateway
+        if query is not None and query.isActive:
+            error = _cleanup_stage(benchmark_events, "streaming_query_stop", query.stop)
+            if error is not None:
+                cleanup_errors.append(f"streaming_query_stop: {error}")
+        error = _cleanup_stage(benchmark_events, "listener_removal",
+                               lambda: spark.streams.removeListener(listener))
+        if error is not None:
+            cleanup_errors.append(f"listener_removal: {error}")
+        error = _cleanup_stage(benchmark_events, "spark_session_stop", spark.stop)
+        if error is not None:
+            cleanup_errors.append(f"spark_session_stop: {error}")
+        if gateway is not None:
+            thread_errors: list[str] = []
+
+            def shutdown_callback_threads() -> None:
+                thread_errors.extend(_shutdown_callback_server(gateway))
+                if thread_errors:
+                    raise RuntimeError("callback server threads did not stop: " + ", ".join(thread_errors))
+
+            error = _cleanup_stage(benchmark_events, "callback_server_shutdown",
+                                   shutdown_callback_threads)
+            if error is not None:
+                cleanup_errors.append(f"callback_server_shutdown: {error}")
+            benchmark_events.write("background_thread_cleanup_completed",
+                                   completed=not thread_errors, remaining_threads=thread_errors)
+            if thread_errors:
+                cleanup_errors.append(f"background callback threads remain: {thread_errors}")
+        else:
+            benchmark_events.write("background_thread_cleanup_completed", completed=True,
+                                   remaining_threads=[])
+        benchmark_events.write("storage_shutdown_complete", completed=not cleanup_errors,
+                               cleanup_errors=cleanup_errors)
+        if cleanup_errors and active_error is None:
+            raise RuntimeError("storage shutdown failed: " + "; ".join(cleanup_errors))
 
 
 def main(argv: list[str] | None = None) -> int:

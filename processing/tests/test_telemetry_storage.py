@@ -16,6 +16,9 @@ from processing.telemetry_storage import (
     build_storage_frame,
     prepare_storage_pair,
     validate_storage_args,
+    wait_for_benchmark_stop,
+    BenchmarkEventWriter,
+    _shutdown_callback_server,
 )
 from processing.kafka_smoke_test import project_kafka_metadata
 from processing.telemetry_validation import classify_telemetry
@@ -116,6 +119,141 @@ class TelemetryStorageConfigurationTests(unittest.TestCase):
 
 
 class StorageProgressTests(unittest.TestCase):
+    def test_callback_shutdown_wait_allows_py4j_accept_timeout(self):
+        import threading
+
+        order = []
+
+        class ConnectionSocket:
+            def shutdown(self, how):
+                order.append(("socket_shutdown", how))
+
+        class Connection:
+            socket = ConnectionSocket()
+
+            def join(self, timeout):
+                order.append(("connection_join", timeout))
+
+            def is_alive(self):
+                return False
+
+        class Server:
+            callback_server_parameters = type("Params", (), {"accept_timeout": 0.01})()
+            thread = None
+            connections = (Connection(),)
+
+        class Gateway:
+            _callback_server = Server()
+
+            def __init__(self):
+                self.called = threading.Event()
+
+            def shutdown_callback_server(self):
+                order.append(("server_shutdown", None))
+                self.called.set()
+
+        gateway = Gateway()
+        self.assertEqual(_shutdown_callback_server(gateway), [])
+        self.assertTrue(gateway.called.is_set())
+        self.assertEqual(order[0][0], "socket_shutdown")
+        self.assertLess(order.index(("connection_join", order[1][1])),
+                        order.index(("server_shutdown", None)))
+
+    def test_benchmark_stop_poll_uses_seconds_and_stops_active_query(self):
+        class FakeQuery:
+            id = "query-1"
+            runId = "run-1"
+            isActive = True
+            status = {"isTriggerActive": False}
+
+            def __init__(self, stop_file):
+                self.stop_file = stop_file
+                self.timeouts = []
+
+            def awaitTermination(self, timeout):
+                self.timeouts.append(timeout)
+                self.stop_file.touch()
+
+            def stop(self):
+                self.isActive = False
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            events_path = root / "events.jsonl"
+            query = FakeQuery(root / "stop")
+            wait_for_benchmark_stop(query, root / "stop", BenchmarkEventWriter(str(events_path), "run-1"))
+            events = [json.loads(line)["event"] for line in events_path.read_text().splitlines()]
+        self.assertEqual(query.timeouts, [0.2])
+        self.assertEqual(events, ["shutdown_request_received", "streaming_query_stop_initiated",
+                                  "streaming_query_stop_completed"])
+
+    def test_benchmark_stop_rejects_query_termination_before_request(self):
+        class FakeQuery:
+            id = "query-1"
+            runId = "run-1"
+            isActive = False
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, "terminated before receiving"):
+                wait_for_benchmark_stop(FakeQuery(), Path(directory) / "stop",
+                                        BenchmarkEventWriter(None, "run-1"))
+
+    def test_benchmark_stop_waits_for_active_trigger_before_query_stop(self):
+        class FakeQuery:
+            id = "query-1"
+            runId = "run-1"
+            isActive = True
+
+            def __init__(self, stop_file):
+                self.stop_file = stop_file
+                self.trigger_active = True
+                self.stop_called = False
+
+            @property
+            def status(self):
+                return {"isTriggerActive": self.trigger_active}
+
+            def awaitTermination(self, timeout):
+                self.assert_poll_timeout(timeout)
+                self.trigger_active = False
+
+            def assert_poll_timeout(self, timeout):
+                if timeout != 0.2:
+                    raise AssertionError(f"unexpected await timeout {timeout}")
+
+            def stop(self):
+                self.stop_called = True
+                self.isActive = False
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stop_file = root / "stop"
+            stop_file.touch()
+            events_path = root / "events.jsonl"
+            query = FakeQuery(stop_file)
+            wait_for_benchmark_stop(query, stop_file, BenchmarkEventWriter(str(events_path), "run-1"))
+            events = [json.loads(line)["event"] for line in events_path.read_text().splitlines()]
+        self.assertTrue(query.stop_called)
+        self.assertEqual(events, ["shutdown_request_received", "shutdown_waiting_for_active_trigger",
+                                  "streaming_query_stop_initiated", "streaming_query_stop_completed"])
+
+    def test_benchmark_kafka_offsets_accept_empty_initial_progress(self):
+        from processing.telemetry_storage import _kafka_offsets_from_progress
+
+        progress = {"sources": [{
+            "description": "KafkaV2[Subscribe[topic-a]]",
+            "endOffset": '{"topic-a":{"0":0,"1":0,"2":0}}',
+        }]}
+        self.assertEqual(_kafka_offsets_from_progress(progress), {0: 0, 1: 0, 2: 0})
+
+    def test_benchmark_offset_extraction_ignores_missing_non_kafka_offsets(self):
+        from processing.telemetry_storage import _kafka_offsets_from_progress
+
+        self.assertEqual(_kafka_offsets_from_progress({"sources": [
+            {"description": "KafkaV2[topic-a]", "endOffset": None},
+            {"description": "rate source", "endOffset": '{"0":7}'},
+        ]}), {})
+
     def test_progress_is_deduplicated_and_gauges_are_not_summed(self):
         metrics = StorageProgress()
         first = {
@@ -140,6 +278,10 @@ class StorageProgressTests(unittest.TestCase):
         result = metrics.snapshot()
         self.assertEqual(result["observed_batch_ids"], [0, 1])
         self.assertEqual(result["source_input_records"], 15)
+        self.assertEqual(result["data_containing_batches"], 2)
+        self.assertEqual(result["empty_or_maintenance_batches"], 0)
+        self.assertEqual(result["batch_metrics"][0]["trigger_execution_duration_ms"], 20)
+        self.assertEqual(result["state_memory_bytes_peak_observed"], 100)
         self.assertEqual(result["state_rows_current"], 3)
         self.assertEqual(result["state_rows_removed"], 5)
         self.assertEqual(result["duplicate_rows_suppressed"], 3)
@@ -152,6 +294,16 @@ class StorageProgressTests(unittest.TestCase):
         self.assertIsNone(result["state_rows_current"])
         self.assertIsNone(result["state_rows_removed"])
         self.assertEqual(result["source_input_records"], 0)
+        self.assertEqual(result["data_containing_batches"], 0)
+        self.assertEqual(result["empty_or_maintenance_batches"], 1)
+        self.assertIsNone(result["state_memory_bytes_peak_observed"])
+
+    def test_batch_classification_remains_null_when_source_counts_are_missing(self):
+        metrics = StorageProgress()
+        metrics.record({"batchId": 0, "durationMs": {"triggerExecution": 10}})
+        result = metrics.snapshot()
+        self.assertIsNone(result["data_containing_batches"])
+        self.assertIsNone(result["empty_or_maintenance_batches"])
 
 
 class TelemetryStorageSparkTests(unittest.TestCase):

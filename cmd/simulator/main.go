@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -69,6 +70,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	kafkaLinger := flags.Duration("kafka-linger", 5*time.Millisecond, "asynchronous producer linger before batching records")
 	kafkaMaxBufferedRecords := flags.Int("kafka-max-buffered-records", 1024, "maximum records buffered by the asynchronous Kafka producer")
 	kafkaShutdownTimeout := flags.Duration("kafka-shutdown-timeout", 30*time.Second, "bounded asynchronous Kafka flush and cleanup timeout")
+	targetEventsPerSecond := flags.Float64("target-events-per-second", 0, "aggregate Kafka submission rate; 0 disables rate limiting")
+	rateLimitBurst := flags.Int("rate-limit-burst", 100, "initial and maximum burst capacity for aggregate Kafka rate limiting")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -77,6 +80,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected positional arguments: %v", flags.Args())
+	}
+	if math.IsNaN(*targetEventsPerSecond) || math.IsInf(*targetEventsPerSecond, 0) || *targetEventsPerSecond < 0 {
+		return errors.New("-target-events-per-second must be finite and nonnegative")
+	}
+	if *rateLimitBurst <= 0 {
+		return errors.New("-rate-limit-burst must be positive")
+	}
+	rateLimiter, err := publisher.NewPublishRateLimiter(*targetEventsPerSecond, *rateLimitBurst)
+	if err != nil {
+		return fmt.Errorf("invalid Kafka rate limit: %w", err)
+	}
+	if *targetEventsPerSecond > 0 && *outputMode != "kafka" {
+		return errors.New("-target-events-per-second requires -output=kafka")
 	}
 
 	startTime, err := time.Parse(time.RFC3339Nano, *startTimeText)
@@ -128,14 +144,48 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 				return err
 			}
 			fmt.Fprintf(stderr, "publishing fleet telemetry synchronously to Kafka topic %q\n", *kafkaTopic)
-			return simulator.RunFleet(ctx, config, func(event telemetry.TelemetryEvent) error {
-				return kafkaPublisher.Publish(ctx, event)
-			})
+			return runSyncKafka(ctx, config, kafkaPublisher, rateLimiter,
+				*targetEventsPerSecond, *rateLimitBurst, stderr)
 		}
-		return runAsyncKafka(ctx, config, kafkaConfig, *kafkaLinger, *kafkaMaxBufferedRecords, *kafkaShutdownTimeout, stderr)
+		return runAsyncKafka(ctx, config, kafkaConfig, *kafkaLinger, *kafkaMaxBufferedRecords,
+			*kafkaShutdownTimeout, rateLimiter, *targetEventsPerSecond, *rateLimitBurst, stderr)
 	default:
 		return fmt.Errorf("invalid -output %q: expected jsonl or kafka", *outputMode)
 	}
+}
+
+// publishRateLimited applies one token immediately before invoking either
+// Kafka publisher API. A nil limiter preserves the existing unpaced path.
+func publishRateLimited(ctx context.Context, limiter *publisher.PublishRateLimiter,
+	publish func() error) error {
+	if limiter != nil {
+		if err := limiter.Wait(ctx); err != nil {
+			return fmt.Errorf("wait for Kafka submission rate limit: %w", err)
+		}
+	}
+	return publish()
+}
+
+func runSyncKafka(ctx context.Context, config simulator.FleetConfig,
+	kafkaPublisher *publisher.KafkaPublisher, limiter *publisher.PublishRateLimiter,
+	targetEventsPerSecond float64, burst int, stderr io.Writer) error {
+	var stats publisher.DeliveryStats
+	started := time.Now()
+	runErr := simulator.RunFleet(ctx, config, func(event telemetry.TelemetryEvent) error {
+		return publishRateLimited(ctx, limiter, func() error {
+			stats.Submitted++
+			if err := kafkaPublisher.Publish(ctx, event); err != nil {
+				stats.Failed++
+				return err
+			}
+			stats.Acknowledged++
+			return nil
+		})
+	})
+	elapsed := time.Since(started)
+	writeKafkaRateDiagnostics(stderr, targetEventsPerSecond, burst, stats.Submitted,
+		stats.Acknowledged, elapsed, elapsed)
+	return runErr
 }
 
 func runAsyncKafka(
@@ -145,6 +195,9 @@ func runAsyncKafka(
 	linger time.Duration,
 	maxBufferedRecords int,
 	shutdownTimeout time.Duration,
+	rateLimiter *publisher.PublishRateLimiter,
+	targetEventsPerSecond float64,
+	rateLimitBurst int,
 	stderr io.Writer,
 ) error {
 	asyncConfig := publisher.DefaultAsyncKafkaConfig(kafkaConfig)
@@ -162,16 +215,30 @@ func runAsyncKafka(
 	cancelReady()
 
 	var runErr error
+	var publishingElapsed time.Duration
+	var deliveryElapsed time.Duration
+	var deliveryStarted time.Time
 	if readyErr != nil {
 		runErr = readyErr
 	} else {
 		fmt.Fprintf(stderr, "publishing fleet telemetry asynchronously to Kafka topic %q\n", kafkaConfig.Topic)
-		runErr = simulator.RunFleet(asyncPublisher.Context(), config, asyncPublisher.Submit)
+		deliveryStarted = time.Now()
+		runErr = simulator.RunFleet(asyncPublisher.Context(), config, func(event telemetry.TelemetryEvent) error {
+			return publishRateLimited(asyncPublisher.Context(), rateLimiter, func() error {
+				return asyncPublisher.Submit(event)
+			})
+		})
+		publishingElapsed = time.Since(deliveryStarted)
 	}
 
 	stats, shutdownErr := asyncPublisher.Shutdown(runErr)
+	if !deliveryStarted.IsZero() {
+		deliveryElapsed = time.Since(deliveryStarted)
+	}
 	fmt.Fprintf(stderr, "Kafka delivery stats: submitted=%d acknowledged=%d failed=%d pending=%d\n",
 		stats.Submitted, stats.Acknowledged, stats.Failed, stats.Pending)
+	writeKafkaRateDiagnostics(stderr, targetEventsPerSecond, rateLimitBurst,
+		stats.Submitted, stats.Acknowledged, publishingElapsed, deliveryElapsed)
 	if shutdownErr != nil {
 		if ctx.Err() != nil && errors.Is(shutdownErr, context.Canceled) {
 			return &asyncInterruptedError{cause: shutdownErr}
@@ -185,4 +252,18 @@ func runAsyncKafka(
 		return fmt.Errorf("asynchronous Kafka delivery incomplete: expected=%d stats=%+v", expected, stats)
 	}
 	return nil
+}
+
+func writeKafkaRateDiagnostics(stderr io.Writer, target float64, burst int,
+	submitted, acknowledged uint64, publishingElapsed, deliveryElapsed time.Duration) {
+	rateFor := func(events uint64, elapsed time.Duration) string {
+		if elapsed <= 0 {
+			return "null"
+		}
+		return fmt.Sprintf("%.3f", float64(events)/elapsed.Seconds())
+	}
+	fmt.Fprintf(stderr,
+		"Kafka rate stats: target_events_per_second=%g burst_capacity=%d submitted=%d acknowledged=%d elapsed_publishing_seconds=%.6f elapsed_delivery_seconds=%.6f submission_events_per_second=%s acknowledgment_events_per_second=%s\n",
+		target, burst, submitted, acknowledged, publishingElapsed.Seconds(), deliveryElapsed.Seconds(),
+		rateFor(submitted, publishingElapsed), rateFor(acknowledged, deliveryElapsed))
 }

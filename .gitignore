@@ -13,6 +13,10 @@ __pycache__/
 /metastore_db/
 /derby.log
 
+# Kafka benchmark outputs and locally compiled benchmark binaries
+/benchmarks/
+/bin/
+
 /data
 /references
 *.log
