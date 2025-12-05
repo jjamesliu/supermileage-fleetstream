@@ -17,6 +17,7 @@ type RunConfig struct {
 	Duration          time.Duration
 	PhysicsInterval   time.Duration
 	TelemetryInterval time.Duration
+	InitialSpeedMPS   float64
 	Vehicle           VehicleConfig
 	Electrical        ElectricalConfig
 	Controller        CruiseController
@@ -41,9 +42,11 @@ func DefaultRunConfig() RunConfig {
 
 // Run executes the simulation over the half-open interval [0, Duration),
 // streaming each telemetry event to emit without retaining prior events.
-// Sampled acceleration describes the preceding physics step; it is zero at
-// the initial sample. Event timestamps derive only from StartTime and integer
-// physics ticks.
+// Initial speed is the state at time zero; initial acceleration is zero because
+// no preceding physics step exists. RPM and electrical measurements at time
+// zero are derived from that speed and the controller's initial command.
+// Later sampled acceleration describes the preceding physics step. Event
+// timestamps derive only from StartTime and integer physics ticks.
 func Run(cfg RunConfig, emit func(telemetry.TelemetryEvent) error) error {
 	return RunContext(context.Background(), cfg, emit)
 }
@@ -64,7 +67,7 @@ func RunContext(ctx context.Context, cfg RunConfig, emit func(telemetry.Telemetr
 
 	physicsTicks := int64(cfg.Duration / cfg.PhysicsInterval)
 	sampleEveryTicks := int64(cfg.TelemetryInterval / cfg.PhysicsInterval)
-	state := VehicleState{EventTime: cfg.StartTime.UTC()}
+	state := VehicleState{SpeedMPS: cfg.InitialSpeedMPS, EventTime: cfg.StartTime.UTC()}
 	var sequenceNumber uint64
 
 	for tick := int64(0); tick < physicsTicks; tick++ {
@@ -118,6 +121,9 @@ func validateRunConfig(cfg RunConfig) error {
 	}
 	if cfg.Duration <= 0 || cfg.PhysicsInterval <= 0 || cfg.TelemetryInterval <= 0 {
 		return errors.New("duration and sampling intervals must be positive")
+	}
+	if !isFinite(cfg.InitialSpeedMPS) || cfg.InitialSpeedMPS < 0 {
+		return errors.New("initial speed must be finite and nonnegative")
 	}
 	if cfg.Duration%cfg.PhysicsInterval != 0 {
 		return errors.New("duration must be an exact multiple of the physics interval")

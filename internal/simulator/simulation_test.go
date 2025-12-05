@@ -101,6 +101,26 @@ func TestRunProducesCanonicalMeasurementsAndApproachesTarget(t *testing.T) {
 	}
 }
 
+func TestRunInitialVelocityProducesConsistentTimeZeroTelemetry(t *testing.T) {
+	cfg := DefaultRunConfig()
+	cfg.Duration = 2 * time.Second
+	cfg.InitialSpeedMPS = 3.25
+	events := collectEvents(t, cfg)
+	first := events[0]
+	assertNear(t, "time-zero speed", *first.SpeedMPS, cfg.InitialSpeedMPS)
+	assertNear(t, "time-zero acceleration", *first.AccelerationMPS2, 0)
+	assertNear(t, "time-zero distance", *first.DistanceM, 0)
+	wantRPM := 60 * cfg.InitialSpeedMPS * cfg.Electrical.GearRatio /
+		(2 * math.Pi * cfg.Electrical.WheelRadiusM)
+	assertNear(t, "time-zero motor RPM", *first.MotorRPM, wantRPM)
+	if *first.PowerW <= cfg.Electrical.AuxiliaryPowerW {
+		t.Errorf("time-zero power = %v, want propulsion plus auxiliary power at nonzero speed", *first.PowerW)
+	}
+	if *events[1].DistanceM <= 0 {
+		t.Errorf("distance after first physics interval = %v, want positive", *events[1].DistanceM)
+	}
+}
+
 func TestRunIsDeterministicAndIdentityUsesVehicleAndRun(t *testing.T) {
 	cfg := DefaultRunConfig()
 	first := collectEvents(t, cfg)
@@ -169,6 +189,10 @@ func TestRunRejectsInvalidConfiguration(t *testing.T) {
 	badController.Controller.TargetSpeedMPS = 0
 	badElectrical := base
 	badElectrical.Electrical.NominalVoltageV = 0
+	negativeInitialSpeed := base
+	negativeInitialSpeed.InitialSpeedMPS = -0.1
+	nanInitialSpeed := base
+	nanInitialSpeed.InitialSpeedMPS = math.NaN()
 
 	tests := []struct {
 		name string
@@ -186,6 +210,8 @@ func TestRunRejectsInvalidConfiguration(t *testing.T) {
 		{"empty run ID", func() RunConfig { c := base; c.RunID = ""; return c }()},
 		{"invalid controller", badController},
 		{"invalid electrical config", badElectrical},
+		{"negative initial speed", negativeInitialSpeed},
+		{"nonfinite initial speed", nanInitialSpeed},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

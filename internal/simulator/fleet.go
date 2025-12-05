@@ -11,6 +11,11 @@ import (
 
 const defaultFleetChannelCapacity = 1024
 
+const (
+	FleetModeHomogeneous   = "homogeneous"
+	FleetModeHeterogeneous = "heterogeneous"
+)
+
 // FleetConfig reuses one RunConfig for every vehicle and adds fleet-level
 // concurrency settings. For multiple vehicles, IDs use the form
 // VehicleIDPrefix-0001, VehicleIDPrefix-0002, and so on. A one-vehicle fleet
@@ -20,6 +25,8 @@ type FleetConfig struct {
 	VehicleCount    int
 	VehicleIDPrefix string
 	ChannelCapacity int
+	FleetMode       string
+	Seed            int64
 }
 
 // DefaultFleetConfig returns the deterministic single-vehicle defaults with
@@ -30,6 +37,8 @@ func DefaultFleetConfig() FleetConfig {
 		VehicleCount:    1,
 		VehicleIDPrefix: "fleetstream-demo-vehicle",
 		ChannelCapacity: defaultFleetChannelCapacity,
+		FleetMode:       FleetModeHomogeneous,
+		Seed:            42,
 	}
 }
 
@@ -46,7 +55,8 @@ func RunFleet(ctx context.Context, cfg FleetConfig, emit func(telemetry.Telemetr
 	if emit == nil {
 		return errors.New("event callback must not be nil")
 	}
-	if err := validateFleetConfig(cfg); err != nil {
+	runConfigs, err := ResolveFleetRunConfigs(cfg)
+	if err != nil {
 		return err
 	}
 
@@ -74,10 +84,8 @@ func RunFleet(ctx context.Context, cfg FleetConfig, emit func(telemetry.Telemetr
 		return firstError
 	}
 
-	producers.Add(cfg.VehicleCount)
-	for vehicleIndex := 0; vehicleIndex < cfg.VehicleCount; vehicleIndex++ {
-		runConfig := cfg.RunConfig
-		runConfig.VehicleID = fleetVehicleID(cfg, vehicleIndex)
+	producers.Add(len(runConfigs))
+	for _, runConfig := range runConfigs {
 		go func(runConfig RunConfig) {
 			defer producers.Done()
 			err := RunContext(fleetCtx, runConfig, func(event telemetry.TelemetryEvent) error {
@@ -129,12 +137,37 @@ func validateFleetConfig(cfg FleetConfig) error {
 	if cfg.VehicleCount > 1 && cfg.VehicleIDPrefix == "" {
 		return errors.New("vehicle ID prefix must be nonempty for a multi-vehicle fleet")
 	}
-	runConfig := cfg.RunConfig
-	runConfig.VehicleID = fleetVehicleID(cfg, 0)
-	if err := validateRunConfig(runConfig); err != nil {
-		return fmt.Errorf("invalid fleet simulation configuration: %w", err)
+	if cfg.FleetMode != "" && cfg.FleetMode != FleetModeHomogeneous && cfg.FleetMode != FleetModeHeterogeneous {
+		return fmt.Errorf("invalid fleet mode %q: expected homogeneous or heterogeneous", cfg.FleetMode)
 	}
 	return nil
+}
+
+// ResolveFleetRunConfigs returns the complete, validated per-vehicle configs
+// in stable vehicle-ID order. Heterogeneous values are generated before any
+// simulation goroutines start, so scheduling cannot affect the result.
+func ResolveFleetRunConfigs(cfg FleetConfig) ([]RunConfig, error) {
+	if err := validateFleetConfig(cfg); err != nil {
+		return nil, err
+	}
+	mode := cfg.FleetMode
+	if mode == "" { // Preserve behavior for callers using a pre-mode struct literal.
+		mode = FleetModeHomogeneous
+	}
+	runs := make([]RunConfig, cfg.VehicleCount)
+	for i := range runs {
+		vehicleID := fleetVehicleID(cfg, i)
+		runConfig := cfg.RunConfig
+		runConfig.VehicleID = vehicleID
+		if mode == FleetModeHeterogeneous {
+			runConfig = HeterogeneousRunConfig(runConfig, cfg.Seed)
+		}
+		if err := validateRunConfig(runConfig); err != nil {
+			return nil, fmt.Errorf("invalid configuration for vehicle %q: %w", vehicleID, err)
+		}
+		runs[i] = runConfig
+	}
+	return runs, nil
 }
 
 func fleetVehicleID(cfg FleetConfig, vehicleIndex int) string {

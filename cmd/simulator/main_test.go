@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,84 @@ func TestRunDefaultsToJSONL(t *testing.T) {
 	}
 	if stderr.Len() != 0 {
 		t.Errorf("default JSONL mode wrote diagnostics: %q", stderr.String())
+	}
+}
+
+func TestRunHeterogeneousWritesResolvedManifest(t *testing.T) {
+	manifestPath := t.TempDir() + "/fleet-config.json"
+	args := []string{
+		"-fleet-mode", "heterogeneous",
+		"-seed", "17",
+		"-vehicles", "3",
+		"-vehicle-prefix", "smv",
+		"-run-id", "heterogeneous-test-run",
+		"-duration", "2s",
+		"-physics-interval", "100ms",
+		"-telemetry-interval", "1s",
+		"-config-manifest-path", manifestPath,
+	}
+	var stdout, stderr bytes.Buffer
+	if err := run(context.Background(), args, &stdout, &stderr); err != nil {
+		t.Fatalf("run() error = %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("JSONL event count = %d, want 6", len(lines))
+	}
+	manifestBytes, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest simulator.ConfigurationManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if manifest.FleetMode != simulator.FleetModeHeterogeneous || manifest.Seed != 17 || manifest.RunID != "heterogeneous-test-run" || len(manifest.Vehicles) != 3 {
+		t.Fatalf("manifest metadata = %+v", manifest)
+	}
+	manifestByVehicle := make(map[string]simulator.VehicleManifest, len(manifest.Vehicles))
+	for _, vehicle := range manifest.Vehicles {
+		manifestByVehicle[vehicle.VehicleID] = vehicle
+	}
+	for _, line := range lines {
+		var event telemetry.TelemetryEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("decode JSONL event: %v", err)
+		}
+		if event.RunID != manifest.RunID {
+			t.Errorf("event run ID = %q, manifest run ID = %q", event.RunID, manifest.RunID)
+		}
+		if event.SequenceNumber == 0 {
+			vehicle, ok := manifestByVehicle[event.VehicleID]
+			if !ok {
+				t.Errorf("event vehicle %q is missing from manifest", event.VehicleID)
+			} else if event.SpeedMPS == nil || *event.SpeedMPS != vehicle.InitialConditions.SpeedMPS {
+				t.Errorf("%s initial telemetry speed = %v, manifest = %v", event.VehicleID, event.SpeedMPS, vehicle.InitialConditions.SpeedMPS)
+			}
+		}
+	}
+
+	var secondStdout, secondStderr bytes.Buffer
+	if err := run(context.Background(), args, &secondStdout, &secondStderr); err == nil {
+		t.Fatal("run() with an existing manifest path succeeded; want no-overwrite error")
+	}
+	if secondStdout.Len() != 0 {
+		t.Errorf("existing manifest collision emitted %d telemetry bytes before failing", secondStdout.Len())
+	}
+	afterCollision, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterCollision, manifestBytes) {
+		t.Error("existing manifest contents changed after rejected overwrite")
+	}
+}
+
+func TestRunRejectsInvalidFleetMode(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	err := run(context.Background(), []string{"-fleet-mode", "random"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "expected homogeneous or heterogeneous") {
+		t.Fatalf("run() error = %v, want invalid fleet mode error", err)
 	}
 }
 

@@ -14,24 +14,24 @@ type SimulatorConfig struct {
 // values are assumptions for simulation, not verified UCLA vehicle
 // specifications. See DefaultVehicleConfig for the provenance of each value.
 type VehicleConfig struct {
-	MassKg               float64
-	MaxMotorPowerW       float64
-	DrivetrainEfficiency float64
-	RollingResistance    float64
-	DragConstant         float64
-	MaxDriveForceN       float64
-	MaxBrakeForceN       float64
+	MassKg               float64 `json:"mass_kg"`
+	MaxMotorPowerW       float64 `json:"max_motor_power_w"`
+	DrivetrainEfficiency float64 `json:"drivetrain_efficiency"`
+	RollingResistance    float64 `json:"rolling_resistance_coefficient"`
+	DragConstant         float64 `json:"aerodynamic_drag_constant_kg_per_m"`
+	MaxDriveForceN       float64 `json:"max_drive_force_n"`
+	MaxBrakeForceN       float64 `json:"max_brake_force_n"`
 }
 
 // ElectricalConfig contains provisional electrical and drivetrain conversion
 // parameters. DefaultElectricalConfig values are FleetStream assumptions
 // because the UCLA references do not document these vehicle specifications.
 type ElectricalConfig struct {
-	NominalVoltageV float64
-	MotorEfficiency float64
-	WheelRadiusM    float64
-	GearRatio       float64
-	AuxiliaryPowerW float64
+	NominalVoltageV float64 `json:"nominal_voltage_v"`
+	MotorEfficiency float64 `json:"motor_efficiency"`
+	WheelRadiusM    float64 `json:"wheel_radius_m"`
+	GearRatio       float64 `json:"gear_ratio"`
+	AuxiliaryPowerW float64 `json:"auxiliary_power_w"`
 }
 
 // DefaultElectricalConfig returns FleetStream's provisional electrical model

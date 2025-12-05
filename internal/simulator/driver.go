@@ -8,8 +8,8 @@ import (
 // CruiseController applies proportional speed-error control around the
 // throttle needed to balance modeled resistance at the target speed.
 type CruiseController struct {
-	TargetSpeedMPS   float64
-	ProportionalGain float64
+	TargetSpeedMPS   float64 `json:"target_speed_mps"`
+	ProportionalGain float64 `json:"proportional_gain"`
 }
 
 // DefaultCruiseController returns the provisional 8 m/s cruise target and a
